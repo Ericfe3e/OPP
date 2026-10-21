@@ -1,4 +1,4 @@
-import type { BeatmapCalculationRequest, BeatmapCalculationResult, BeatmapDownloadProgress, BeatmapDownloadRequest, BeatmapDownloadResult, BeatmapOpenResult, BeatmapSourceStatus, CollectedBeatmapsets, OnlineBeatmapSearchQuery, OnlineBeatmapSearchResponse, OnlineBeatmapset, OsuClient } from "../../types/osu";
+import type { BeatmapCalculationRequest, BeatmapCalculationResult, BeatmapDownloadProgress, BeatmapDownloadRequest, BeatmapDownloadResult, BeatmapOpenResult, BeatmapSourceStatus, CollectedBeatmapsets, NeteasePlaylist, OnlineBeatmapSearchQuery, OnlineBeatmapSearchResponse, OnlineBeatmapset, OsuClient } from "../../types/osu";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { call, isTauri } from "./invoke";
 
@@ -35,6 +35,9 @@ export const onlineBeatmapsApi = {
     call<void>("cancel_online_beatmap_download"),
 
   openDownloadedPath: (path: string) => call<void>("open_downloaded_path", { path }),
+
+  fetchNeteasePlaylist: (playlistId: string) =>
+    call<NeteasePlaylist>("fetch_netease_playlist", { playlistId }),
 
   openBeatmapFiles: (client: OsuClient, archivePaths: string[]) =>
     call<BeatmapOpenResult>("open_beatmap_files", { client, archivePaths }),

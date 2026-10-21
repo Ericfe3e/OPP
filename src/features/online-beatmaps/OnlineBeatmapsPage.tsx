@@ -22,6 +22,7 @@ import { OnlineStageToolbar } from "./OnlineStageToolbar";
 import { OnlineStageSong } from "./OnlineStageSong";
 import { OnlineHome } from "./OnlineHome";
 import { DownloadDrawer } from "./DownloadDrawer";
+import { PlaylistImportDialog } from "./PlaylistImportDialog";
 import { OnlineResults } from "./OnlineResults";
 import { downloadSession } from "./downloadSession";
 import { useOnlineDownload } from "./useOnlineDownload";
@@ -154,7 +155,7 @@ function OnlineBeatmapsClient({ ruleset, linkedQuery }: { ruleset: Ruleset; link
       <StageBackground source={artwork.source} reduceMotion={reduced} />
       <nav className="online-engine-nav" aria-label="在线谱面导航">
         <span className="online-location">在线谱面{view === "stage" ? " / 舞台" : view === "results" ? " / 搜索" : ""}</span>
-        <DownloadDrawer />
+        <div><PlaylistImportDialog ruleset={ruleset} /><DownloadDrawer /></div>
       </nav>
       <header className="online-stage-toolbar">
         <div className="online-home-intro" aria-hidden={view !== "home"} inert={view !== "home"}><div><BeatmapSearchHeading icon={<Music2 />} title="OPP Beatmaps" description="寻找下一首想玩的谱面" /></div></div>

@@ -81,6 +81,7 @@ pub(crate) use crate::{
             music_queue_page, music_set_queue, music_state, music_window_mode, music_window_ready,
         },
         netease_music::open_netease_music_search,
+        netease_playlist::fetch_netease_playlist,
         obs::{get_obs_scenes, get_obs_status, refresh_selected_obs_scene, save_obs_connection},
         online_beatmaps::{
             cancel_online_beatmap_download, collect_online_beatmapsets,
@@ -368,6 +369,7 @@ macro_rules! handler {
             dedupe_lazer_files,
             cancel_lazer_dedupe,
             open_netease_music_search,
+            fetch_netease_playlist,
             convert_mania_beatmaps,
             inspect_beatmap_preview,
             generate_beatmap_preview,

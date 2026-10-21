@@ -1,0 +1,328 @@
+/* 歌单导入复核面板。复用 .online-dialog 的基础外观，这里只补布局与状态配色。 */
+
+.online-playlist-dialog {
+  top: 4vh;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(980px, calc(100vw - 36px));
+  max-height: 92vh;
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  overflow: hidden;
+}
+
+.online-playlist-dialog > h2,
+.online-playlist-dialog > p {
+  flex-shrink: 0;
+}
+
+/* ---------------------------------------------------------------- 输入区 */
+
+.pl-input {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.pl-input > label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-muted, #aeb9c9);
+}
+
+.pl-input textarea {
+  width: 100%;
+  resize: vertical;
+  min-height: 84px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--online-line);
+  background: #ffffff08;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  line-height: 1.6;
+}
+
+.pl-input textarea::placeholder {
+  color: #8c99ab;
+}
+
+.pl-input-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.pl-input-actions small {
+  font-size: 11px;
+  color: var(--text-muted, #aeb9c9);
+  line-height: 1.5;
+}
+
+/* ------------------------------------------------------------ 歌单元信息 */
+
+.pl-meta {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-wrap: wrap;
+  margin-top: 14px;
+  font-size: 12px;
+  color: var(--text-muted, #aeb9c9);
+}
+
+.pl-meta progress,
+.pl-summary + * progress {
+  width: 120px;
+  height: 4px;
+  margin-left: 8px;
+  vertical-align: middle;
+  accent-color: var(--theme-primary);
+}
+
+/* ---------------------------------------------------------------- 汇总 */
+
+.pl-summary {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  flex-shrink: 0;
+}
+
+.pl-summary li {
+  padding: 4px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--online-line);
+  font-size: 11px;
+  color: var(--text-muted, #aeb9c9);
+}
+
+.pl-summary li[data-tone="ok"] {
+  border-color: #6ee7b755;
+  color: #6ee7b7;
+}
+
+.pl-summary li[data-tone="warn"] {
+  border-color: #fbbf2455;
+  color: #fbbf24;
+}
+
+.pl-summary strong {
+  color: inherit;
+  font-weight: 650;
+}
+
+.pl-attention {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid #fbbf2433;
+  background: #fbbf240f;
+  color: #f0c46a;
+  font-size: 11px;
+  line-height: 1.5;
+  flex-shrink: 0;
+}
+
+/* ---------------------------------------------------------------- 列表 */
+
+.pl-rows {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin-top: 10px;
+  padding-right: 4px;
+  scrollbar-width: thin;
+}
+
+.pl-row {
+  display: grid;
+  grid-template-columns: 26px minmax(150px, 1fr) minmax(230px, 1.5fr) auto;
+  align-items: start;
+  gap: 12px;
+  padding: 10px 4px;
+  border-bottom: 1px solid #ffffff0b;
+}
+
+.pl-row[data-skipped] {
+  opacity: 0.45;
+}
+
+.pl-row[data-status="failed"] {
+  background: #f8717108;
+}
+
+.pl-index {
+  font-size: 11px;
+  color: #7d8b9e;
+  font-variant-numeric: tabular-nums;
+  padding-top: 3px;
+}
+
+.pl-source {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pl-source strong,
+.pl-selected strong {
+  display: block;
+  font-size: 13px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pl-source small,
+.pl-selected small {
+  font-size: 11px;
+  color: var(--text-muted, #aeb9c9);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.pl-match {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.pl-status {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  align-self: flex-start;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: #ffffff0d;
+  color: var(--text-muted, #aeb9c9);
+}
+
+.pl-status[data-status="matched"] {
+  background: #6ee7b71f;
+  color: #6ee7b7;
+}
+
+.pl-status[data-status="unmatched"] {
+  background: #fbbf241f;
+  color: #fbbf24;
+}
+
+.pl-status[data-status="failed"] {
+  background: #f8717122;
+  color: #f87171;
+}
+
+.pl-error,
+.pl-hint {
+  font-size: 11px;
+  line-height: 1.5;
+  color: #8c99ab;
+}
+
+.pl-error {
+  color: #f87171;
+}
+
+.pl-selected {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.pl-selected img {
+  width: 38px;
+  height: 38px;
+  flex-shrink: 0;
+  object-fit: cover;
+  border-radius: 6px;
+}
+
+.pl-selected span {
+  min-width: 0;
+}
+
+.pl-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.pl-actions select {
+  max-width: 210px;
+}
+
+.pl-actions button {
+  min-height: 28px;
+  padding: 4px 7px;
+}
+
+.pl-spin {
+  animation: pl-spin 900ms linear infinite;
+}
+
+@keyframes pl-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+/* ---------------------------------------------------------------- 底部 */
+
+.pl-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  flex-shrink: 0;
+  margin-top: 14px;
+  padding-top: 14px;
+  border-top: 1px solid var(--online-line);
+}
+
+.pl-footer > div {
+  display: flex;
+  gap: 8px;
+}
+
+/* 浅色主题：行分隔与输入框底色换成深色透明，否则几乎看不见。 */
+:root[data-theme-mode="light"] .pl-row {
+  border-bottom-color: #202a4014;
+}
+
+:root[data-theme-mode="light"] .pl-input textarea {
+  background: #202a400a;
+}
+
+:root[data-theme-mode="light"] .pl-index,
+:root[data-theme-mode="light"] .pl-error,
+:root[data-theme-mode="light"] .pl-hint {
+  color: #5b6472;
+}
+
+:root[data-theme-mode="light"] .pl-attention {
+  color: #8a5a00;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .pl-spin {
+    animation: none;
+  }
+}

@@ -26,6 +26,7 @@ pub(crate) mod local_scores;
 pub(crate) mod music_player;
 // 打开网易云音乐搜索外部歌曲。
 pub(crate) mod netease_music;
+pub(crate) mod netease_playlist;
 // OBS WebSocket 场景联动。
 pub(crate) mod obs;
 // 在线谱面搜索与多镜像下载。
