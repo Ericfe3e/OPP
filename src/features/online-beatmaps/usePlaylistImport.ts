@@ -9,9 +9,12 @@ import {
   type PlaylistEntry,
 } from "./playlistModel";
 import {
+  MAX_CONSECUTIVE_FAILURES,
+  MAX_SEARCH_REQUESTS,
   applySearchResult,
   createRows,
   entriesFromTracks,
+  isRateLimitError,
   markRowFailed,
   markRowSearching,
   resolvePlaylistInput,
@@ -52,6 +55,8 @@ async function runPool<T>(
   await Promise.all(runners);
 }
 
+export type PlaylistStopReason = "rate-limit" | "too-many-requests" | "network";
+
 export function usePlaylistImport(ruleset: Ruleset) {
   const [rows, setRows] = useState<PlaylistRow[]>([]);
   const [phase, setPhase] = useState<PlaylistImportPhase>("idle");
@@ -59,11 +64,26 @@ export function usePlaylistImport(ruleset: Ruleset) {
   const [declaredTotal, setDeclaredTotal] = useState<number | null>(null);
   const [unavailableCount, setUnavailableCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
+  /** 本轮已发出的请求数，用于界面提示与上限判断。 */
+  const [requestCount, setRequestCount] = useState(0);
+  const [stopReason, setStopReason] = useState<PlaylistStopReason | null>(null);
   /**
    * 运行令牌。每次开始或取消都会自增，异步回调只在自己仍是当前令牌时写状态。
    * 这样用户中途换歌单或关闭面板时，上一轮迟到的搜索结果不会写进新一轮的行里。
    */
   const runRef = useRef(0);
+  /** 计数器用 ref：state 更新是异步的，并发 worker 里必须读到即时值。 */
+  const requestRef = useRef(0);
+  const failureRef = useRef(0);
+  /** 熔断开关。置位后所有 worker 在下一个检查点退出。 */
+  const stopRef = useRef(false);
+
+  const halt = useCallback((reason: PlaylistStopReason, message: string) => {
+    stopRef.current = true;
+    setStopReason(reason);
+    setError(message);
+    setPhase("done");
+  }, []);
 
   /**
    * 逐级搜索一首歌：按「精确 → 宽松」的计划依次尝试，第一次拿到可信匹配就停。
@@ -78,9 +98,19 @@ export function usePlaylistImport(ruleset: Ruleset) {
       const collected: OnlineBeatmapset[] = [];
       let lastError: unknown = null;
       for (const plan of plans) {
-        if (token !== runRef.current) return;
+        if (token !== runRef.current || stopRef.current) return;
+        if (requestRef.current >= MAX_SEARCH_REQUESTS) {
+          halt(
+            "too-many-requests",
+            `本次导入已发出 ${MAX_SEARCH_REQUESTS} 次请求，为保护接口额度已停止核对。已完成的匹配结果保留，可直接继续使用或下次接着导。`,
+          );
+          return;
+        }
         try {
           const page = await desktopApi.searchOnlineBeatmapsets(plan.query);
+          requestRef.current += 1;
+          setRequestCount(requestRef.current);
+          failureRef.current = 0;
           collected.push(...(page.beatmapsets ?? []));
           const confident = pickBestCandidate(
             row.entry,
@@ -88,7 +118,25 @@ export function usePlaylistImport(ruleset: Ruleset) {
           );
           if (confident) break;
         } catch (caught) {
+          requestRef.current += 1;
+          setRequestCount(requestRef.current);
+          failureRef.current += 1;
           lastError = caught;
+          const message = errorMessage(caught);
+          if (isRateLimitError(message)) {
+            halt(
+              "rate-limit",
+              "osu! 接口返回「请求过于频繁」（429），已停止核对。约 1 分钟后重新点「解析并匹配」即可继续，已完成的匹配结果不受影响。",
+            );
+            return;
+          }
+          if (failureRef.current >= MAX_CONSECUTIVE_FAILURES) {
+            halt(
+              "network",
+              `连续 ${MAX_CONSECUTIVE_FAILURES} 次请求失败，已停止核对，避免继续发出注定失败的请求。请检查网络或代理后重试。最后一次错误：${message}`,
+            );
+            return;
+          }
         }
       }
       if (token !== runRef.current) return;
@@ -96,15 +144,15 @@ export function usePlaylistImport(ruleset: Ruleset) {
         setRows((current) => applySearchResult(current, row.key, collected));
         return;
       }
+      // 一级都没抛错却拿不到结果，说明"这首歌在 osu! 里没有上架谱面"，
+      // 属于未匹配而不是失败——把两者混为一谈会让用户去点一个永远没用处的重试。
       setRows((current) =>
-        markRowFailed(
-          current,
-          row.key,
-          errorMessage(lastError ?? new Error("搜索没有返回任何谱面")),
-        ),
+        lastError
+          ? markRowFailed(current, row.key, errorMessage(lastError))
+          : applySearchResult(current, row.key, []),
       );
     },
-    [ruleset],
+    [halt, ruleset],
   );
 
   const searchAll = useCallback(
@@ -128,6 +176,11 @@ export function usePlaylistImport(ruleset: Ruleset) {
       }
       const token = runRef.current + 1;
       runRef.current = token;
+      stopRef.current = false;
+      requestRef.current = 0;
+      failureRef.current = 0;
+      setRequestCount(0);
+      setStopReason(null);
       setError(null);
       setRows([]);
       setPlaylistName(null);
@@ -188,6 +241,11 @@ export function usePlaylistImport(ruleset: Ruleset) {
 
   const reset = useCallback(() => {
     runRef.current += 1;
+    stopRef.current = true;
+    requestRef.current = 0;
+    failureRef.current = 0;
+    setRequestCount(0);
+    setStopReason(null);
     setRows([]);
     setPhase("idle");
     setPlaylistName(null);
@@ -205,6 +263,8 @@ export function usePlaylistImport(ruleset: Ruleset) {
     unavailableCount,
     error,
     setError,
+    requestCount,
+    stopReason,
     start,
     retryRow,
     cancel,

@@ -20,6 +20,12 @@ export interface PlaylistEntry {
   artist: string;
   /** 原始行号，从 1 开始，用于在界面上定位到具体某一行。 */
   line: number;
+  /**
+   * 歌单给出的时长（毫秒）。来自网易云接口，手动粘贴的列表没有这个值。
+   *
+   * 这是唯一无法伪造的身份特征：同名不同曲的名字可以完全一样，时长不会。
+   */
+  durationMs?: number;
 }
 
 /** 一首歌与某个候选谱面集的匹配结果。 */
@@ -190,6 +196,48 @@ function bestCrossSimilarity(left: string[], right: string[]): number {
 }
 
 /** 计算一首歌与一个候选谱面集的匹配度。 */
+/**
+ * 歌手完全不沾边时的衰减系数。
+ *
+ * 标题相同、艺人对不上，大概率是同名不同曲（`REFLECTION` 与 `リフレクション` 这种：
+ * 罗马字后完全一样，实际是两位不同艺人的不同作品）。0.75 × 0.6 = 0.45，
+ * 落到自动收录阈值以下，变成「待确认」，但候选仍留在换选列表里。
+ */
+export const ARTIST_MISMATCH_FACTOR = 0.6;
+
+/**
+ * 时长差异分档。
+ *
+ * 用户决策：**TV Size 与完整版算同一首歌**，所以这里只降权、不否决。
+ * 分档依据是"同名不同曲通常差 30 秒以上，剪辑版差 60~120 秒"。
+ */
+const DURATION_PENALTIES: Array<{ maxDiffSeconds: number; factor: number }> = [
+  { maxDiffSeconds: 15, factor: 1 },
+  { maxDiffSeconds: 60, factor: 0.85 },
+  { maxDiffSeconds: 150, factor: 0.6 },
+  { maxDiffSeconds: Number.POSITIVE_INFINITY, factor: 0.25 },
+];
+
+/**
+ * 按时长差给出的衰减系数；没有时长信息时不做任何衰减。
+ *
+ * 谱面集可能同时包含 TV Size 与完整版，所以取**最接近的那个难度**作为比较基准——
+ * 只要有一档时长对得上，就认为版本一致。
+ */
+export function durationPenalty(
+  durationMs: number | undefined,
+  beatmapset: OnlineBeatmapset,
+): number {
+  if (!durationMs || durationMs <= 0) return 1;
+  const lengths = (beatmapset.beatmaps ?? [])
+    .map((beatmap) => beatmap.total_length)
+    .filter((value): value is number => typeof value === "number" && Number.isFinite(value) && value > 0);
+  if (!lengths.length) return 1;
+  const seconds = durationMs / 1000;
+  const closest = Math.min(...lengths.map((length) => Math.abs(seconds - length)));
+  return DURATION_PENALTIES.find((tier) => closest <= tier.maxDiffSeconds)?.factor ?? 1;
+}
+
 export function matchScore(
   entry: PlaylistEntry,
   beatmapset: OnlineBeatmapset,
@@ -204,17 +252,20 @@ export function matchScore(
   const mine = splitArtists(entry.artist)
     .map(normalizeSongText)
     .filter(Boolean);
-  if (!mine.length) return titleScore;
   // 两边都拆成艺人名再两两比对：歌单写「A / B」而 osu! 写「A feat. B」时，
   // 只要有一个艺人名对得上，就应该拿到对应分数。
   const theirs = [beatmapset.artist, beatmapset.artist_unicode]
     .flatMap((value) => (value ? splitArtists(value) : []))
     .map(normalizeSongText)
     .filter(Boolean);
-  if (!theirs.length) return titleScore;
-  return (
-    titleScore * TITLE_WEIGHT + bestCrossSimilarity(mine, theirs) * ARTIST_WEIGHT
-  );
+
+  let score = titleScore;
+  if (mine.length && theirs.length) {
+    const artistScore = bestCrossSimilarity(mine, theirs);
+    score = titleScore * TITLE_WEIGHT + artistScore * ARTIST_WEIGHT;
+    if (artistScore === 0) score *= ARTIST_MISMATCH_FACTOR;
+  }
+  return score * durationPenalty(entry.durationMs, beatmapset);
 }
 
 /** 按匹配度降序排列候选；同分时用 id 保证顺序稳定，便于测试与界面刷新。 */

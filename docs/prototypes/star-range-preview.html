@@ -1,0 +1,516 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>星级范围控件 · 交互原型</title>
+<style>
+  :root {
+    --color-background-primary: #ffffff;
+    --color-background-secondary: #f4f4f2;
+    --color-border-tertiary: #e6e6e3;
+    --color-border-secondary: #d5d5d1;
+    --color-text-primary: #1b1b19;
+    --color-text-secondary: #6a6a66;
+    --color-text-tertiary: #9b9b96;
+    --color-text-info: #185fa5;
+    --border-radius-md: 8px;
+    --border-radius-lg: 12px;
+    --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace;
+  }
+
+  * { box-sizing: border-box; }
+
+  body {
+    margin: 0;
+    padding: 40px 20px 80px;
+    background: #fafaf8;
+    color: var(--color-text-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    font-size: 14px;
+    line-height: 1.6;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  main { max-width: 560px; margin: 0 auto; display: grid; gap: 16px; }
+
+  .eyebrow {
+    margin: 0 0 4px;
+    font-size: 12px;
+    letter-spacing: .04em;
+    color: var(--color-text-tertiary);
+  }
+
+  .card {
+    background: var(--color-background-primary);
+    border: .5px solid var(--color-border-tertiary);
+    border-radius: var(--border-radius-lg);
+    padding: 1.25rem 1.5rem;
+  }
+
+  .card-head {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    margin-bottom: 1rem;
+  }
+
+  .card-head h2 { margin: 0; font-size: 14px; font-weight: 500; }
+  .card-head .sub { margin: 2px 0 0; font-size: 12px; color: var(--color-text-tertiary); }
+
+  .readout {
+    font-family: var(--font-mono);
+    font-size: 22px;
+    font-weight: 500;
+    color: var(--color-text-info);
+    white-space: nowrap;
+    font-variant-numeric: tabular-nums;
+  }
+
+  .row {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .row + .row { margin-top: 10px; }
+
+  .row-label {
+    width: 32px;
+    flex-shrink: 0;
+    font-size: 12px;
+    color: var(--color-text-secondary);
+  }
+
+  .step-btn {
+    width: 32px;
+    height: 32px;
+    flex-shrink: 0;
+    border: .5px solid var(--color-border-secondary);
+    border-radius: var(--border-radius-md);
+    background: var(--color-background-secondary);
+    color: var(--color-text-primary);
+    font-size: 16px;
+    line-height: 1;
+    cursor: pointer;
+    user-select: none;
+  }
+  .step-btn:hover { background: #ececea; }
+  .step-btn:active { transform: translateY(.5px); }
+
+  input[type="range"] {
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    margin: 0;
+    accent-color: var(--color-text-info);
+    cursor: pointer;
+  }
+
+  .num {
+    width: 84px;
+    flex-shrink: 0;
+    padding: 6px 8px;
+    border: .5px solid var(--color-border-secondary);
+    border-radius: var(--border-radius-md);
+    background: var(--color-background-primary);
+    color: var(--color-text-primary);
+    font-family: var(--font-mono);
+    font-size: 13px;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+  }
+  .num:focus { outline: 2px solid #185fa533; outline-offset: 1px; }
+
+  .presets {
+    display: flex;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-top: 1rem;
+    padding-top: .9rem;
+    border-top: .5px solid var(--color-border-tertiary);
+  }
+
+  .chip {
+    padding: 5px 11px;
+    border: .5px solid var(--color-border-secondary);
+    border-radius: 999px;
+    background: transparent;
+    color: var(--color-text-secondary);
+    font-size: 12px;
+    cursor: pointer;
+  }
+  .chip:hover { background: var(--color-background-secondary); }
+  .chip[data-active] {
+    border-color: #185fa5;
+    background: #185fa50f;
+    color: var(--color-text-info);
+  }
+
+  .hint {
+    margin: .75rem 0 0;
+    font-size: 12px;
+    color: var(--color-text-tertiary);
+  }
+
+  /* 星级分布轴：一眼看出难度集中在哪，以及区间盖住了什么。 */
+  .axis {
+    position: relative;
+    height: 66px;
+    margin: 4px 0 0;
+  }
+
+  .axis-track {
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 26px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--color-background-secondary);
+    border: .5px solid var(--color-border-tertiary);
+  }
+
+  .axis-fill {
+    position: absolute;
+    top: 26px;
+    height: 8px;
+    border-radius: 999px;
+    background: var(--color-text-info);
+    opacity: .85;
+  }
+
+  .tick {
+    position: absolute;
+    top: 40px;
+    transform: translateX(-50%);
+    font-size: 10px;
+    color: var(--color-text-tertiary);
+    font-variant-numeric: tabular-nums;
+  }
+
+  .dot {
+    position: absolute;
+    top: 27px;
+    width: 6px;
+    height: 6px;
+    margin-left: -3px;
+    border-radius: 50%;
+    background: #cfcfca;
+    transition: background .12s ease;
+  }
+
+  .dot[data-in] { background: var(--color-text-info); }
+
+  .dots {
+    position: relative;
+    height: 0;
+  }
+
+  .stats {
+    display: flex;
+    gap: 20px;
+    margin-top: 1rem;
+    padding-top: .9rem;
+    border-top: .5px solid var(--color-border-tertiary);
+  }
+
+  .stat b {
+    display: block;
+    font-family: var(--font-mono);
+    font-size: 18px;
+    font-weight: 500;
+    color: var(--color-text-primary);
+  }
+
+  .stat span { font-size: 12px; color: var(--color-text-tertiary); }
+
+  .hits {
+    margin: .9rem 0 0;
+    padding: 0;
+    list-style: none;
+    max-height: 210px;
+    overflow-y: auto;
+    border-top: .5px solid var(--color-border-tertiary);
+  }
+
+  .hits li {
+    display: flex;
+    align-items: baseline;
+    gap: 8px;
+    padding: 7px 0;
+    border-bottom: .5px solid #f0f0ee;
+    font-size: 12.5px;
+  }
+
+  .hits .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hits .meta { color: var(--color-text-tertiary); font-size: 11.5px; }
+  .hits .star {
+    font-family: var(--font-mono);
+    color: var(--color-text-info);
+    font-variant-numeric: tabular-nums;
+  }
+  .hits .empty { color: var(--color-text-tertiary); padding: 12px 0; border: 0; }
+</style>
+</head>
+<body>
+<main>
+  <p class="eyebrow">OPP · 歌单导入 · 难度范围（交互原型）</p>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>星级范围</h2>
+        <p class="sub">两位小数，与 osu! 一致</p>
+      </div>
+      <output class="readout" id="readout">0.00 – 10.00</output>
+    </div>
+
+    <div class="row">
+      <span class="row-label">最低</span>
+      <button class="step-btn" id="minMinus" aria-label="最低星级减 0.01">−</button>
+      <input type="range" id="minRange" min="0" max="10" step="0.01" value="0" aria-label="最低星级">
+      <button class="step-btn" id="minPlus" aria-label="最低星级加 0.01">+</button>
+      <input class="num" id="minNum" type="number" min="0" max="10" step="0.01" value="0.00" aria-label="最低星级精确值">
+    </div>
+
+    <div class="row">
+      <span class="row-label">最高</span>
+      <button class="step-btn" id="maxMinus" aria-label="最高星级减 0.01">−</button>
+      <input type="range" id="maxRange" min="0" max="10" step="0.01" value="10" aria-label="最高星级">
+      <button class="step-btn" id="maxPlus" aria-label="最高星级加 0.01">+</button>
+      <input class="num" id="maxNum" type="number" min="0" max="10" step="0.01" value="10.00" aria-label="最高星级精确值">
+    </div>
+
+    <div class="presets" id="presets">
+      <button class="chip" data-min="0" data-max="10">全部</button>
+      <button class="chip" data-min="4" data-max="10">4★以上</button>
+      <button class="chip" data-min="4" data-max="6">4–6★</button>
+      <button class="chip" data-min="5" data-max="7">5–7★</button>
+      <button class="chip" data-min="6" data-max="10">6★以上</button>
+    </div>
+
+    <p class="hint">滑块粗调 · 滚轮 ±0.01 · 长按按钮连续步进 · 也可直接填数值</p>
+  </section>
+
+  <section class="card">
+    <div class="card-head">
+      <div>
+        <h2>命中情况</h2>
+        <p class="sub">来自 18 张谱面集的 47 个难度</p>
+      </div>
+    </div>
+
+    <div class="axis" id="axis">
+      <div class="axis-track"></div>
+      <div class="axis-fill" id="fill"></div>
+      <div class="dots" id="dots"></div>
+      <span class="tick" style="left:0%">0</span>
+      <span class="tick" style="left:25%">2.5</span>
+      <span class="tick" style="left:50%">5</span>
+      <span class="tick" style="left:75%">7.5</span>
+      <span class="tick" style="left:100%">10</span>
+    </div>
+
+    <div class="stats">
+      <div class="stat"><b id="diffCount">47</b><span>命中难度</span></div>
+      <div class="stat"><b id="setCount">18</b><span>命中歌曲</span></div>
+      <div class="stat"><b id="excluded">0</b><span>被排除</span></div>
+    </div>
+
+    <ul class="hits" id="hits"></ul>
+  </section>
+</main>
+
+<script>
+  // 假的谱面集数据：星级范围接近真实 osu! 分布（低星多、高星少）。
+  const SETS = [
+    { name: "OOPARTS", artist: "かめりあ", diffs: [2.11, 4.32, 5.87, 6.94] },
+    { name: "Duplicity Shade", artist: "Sennzai / HyuN", diffs: [3.45, 5.23, 6.71] },
+    { name: "RPG", artist: "Yooh", diffs: [2.58, 4.01, 5.44, 6.02] },
+    { name: "Purple Palace", artist: "BilliumMoto", diffs: [4.87, 6.33] },
+    { name: "of Ambrosia", artist: "Frums", diffs: [1.94, 3.76, 5.12] },
+    { name: "Blue Zenith", artist: "xi", diffs: [5.98, 7.12, 7.88] },
+    { name: "Freedom Dive", artist: "xi", diffs: [6.44, 7.65] },
+    { name: "Catch the Glory", artist: "Sennzai", diffs: [3.02, 4.66, 5.79] },
+    { name: "Uchiage Hanabi", artist: "DAOKO × 米津玄師", diffs: [1.72, 3.33, 4.58] },
+    { name: "Blue Bird", artist: "Ikimono-gakari", diffs: [2.24, 4.12] },
+    { name: "Kimi no Kioku", artist: "Shoji Meguro", diffs: [2.88, 4.44, 5.61] },
+    { name: "Yomi Yori", artist: "Imperial Circus", diffs: [3.91, 5.67, 6.88] },
+    { name: "Snow Drive", artist: "xi", diffs: [4.23, 5.95, 7.01] },
+    { name: "Aiae", artist: "Nekomata Master", diffs: [3.14, 4.87] },
+    { name: "The Sun The Moon The Star", artist: "Aether", diffs: [5.12, 6.55] },
+    { name: "Megalovania", artist: "Toby Fox", diffs: [2.66, 4.03, 5.28] },
+    { name: "Last Regrets", artist: "Key Sounds Label", diffs: [1.88, 3.55] },
+    { name: "End Time", artist: "Cres", diffs: [5.71, 6.94, 7.42] },
+  ];
+
+  const flat = [];
+  SETS.forEach((set, setIndex) => {
+    set.diffs.forEach((star, diffIndex) => {
+      flat.push({ setIndex, diffIndex, star, name: set.name, artist: set.artist });
+    });
+  });
+
+  const state = { min: 0, max: 10 };
+  const $ = (id) => document.getElementById(id);
+
+  const round2 = (v) => Math.round(v * 100) / 100;
+  const clamp = (v) => Math.max(0, Math.min(10, round2(Number.isFinite(v) ? v : 0)));
+
+  function setRange(min, max) {
+    // 上下限交叉时把对方推着走，而不是交换——拖到一半时交换会让滑块"跳"，手感很差。
+    state.min = clamp(min);
+    state.max = clamp(max);
+    if (state.min > state.max) {
+      if (document.activeElement === $("minNum") || document.activeElement === $("minRange")) {
+        state.max = state.min;
+      } else {
+        state.min = state.max;
+      }
+    }
+    render();
+  }
+
+  function render() {
+    const { min, max } = state;
+    $("readout").textContent = `${min.toFixed(2)} – ${max.toFixed(2)}`;
+    $("minRange").value = min;
+    $("maxRange").value = max;
+    if (document.activeElement !== $("minNum")) $("minNum").value = min.toFixed(2);
+    if (document.activeElement !== $("maxNum")) $("maxNum").value = max.toFixed(2);
+
+    $("fill").style.left = `${(min / 10) * 100}%`;
+    $("fill").style.width = `${((max - min) / 10) * 100}%`;
+
+    const inside = flat.filter((d) => d.star >= min && d.star <= max);
+    const setsInside = new Set(inside.map((d) => d.setIndex));
+
+    $("diffCount").textContent = inside.length;
+    $("setCount").textContent = setsInside.size;
+    $("excluded").textContent = flat.length - inside.length;
+
+    // 每个难度在轴上占一个点，重叠时用透明度叠加出密度感。
+    $("dots").innerHTML = flat
+      .map((d) => `<i class="dot" style="left:${(d.star / 10) * 100}%" ${d.star >= min && d.star <= max ? "data-in" : ""}></i>`)
+      .join("");
+
+    const bySet = new Map();
+    inside.forEach((d) => {
+      if (!bySet.has(d.setIndex)) bySet.set(d.setIndex, []);
+      bySet.get(d.setIndex).push(d);
+    });
+
+    const list = [...bySet.entries()]
+      .sort((a, b) => a[1][0].star - b[1][0].star)
+      .map(([, diffs]) => {
+        const head = diffs[0];
+        const stars = diffs.map((d) => d.star.toFixed(2)).join(" / ");
+        return `<li>
+          <span class="star">${stars}</span>
+          <span class="name">${head.name}<span class="meta"> · ${head.artist}</span></span>
+        </li>`;
+      });
+
+    $("hits").innerHTML = list.length
+      ? list.join("")
+      : `<li class="empty">这个区间里没有难度，试试放宽范围。</li>`;
+
+    // 预设按钮的选中态：完全匹配才高亮。
+    document.querySelectorAll("#presets .chip").forEach((chip) => {
+      const active = Number(chip.dataset.min) === min && Number(chip.dataset.max) === max;
+      if (active) chip.setAttribute("data-active", "");
+      else chip.removeAttribute("data-active");
+    });
+  }
+
+  // 滑块
+  $("minRange").addEventListener("input", (e) => setRange(parseFloat(e.target.value), state.max));
+  $("maxRange").addEventListener("input", (e) => setRange(state.min, parseFloat(e.target.value)));
+
+  // 精确值输入
+  //
+  // 输入过程中允许空串与中间态（"3."、"-"），不提交、不强推另一边。
+  // 早期版本用 `parseFloat(value) || 0` 立即提交，导致「清空最高框」会把最高设成 0，
+  // 而最低 3 大于 0，于是两边一起被压成 0——这是输入法还没结束就急着下判断的典型错误。
+  function bindNumber(input, isMin) {
+    const apply = (value) => (isMin ? setRange(value, state.max) : setRange(state.min, value));
+
+    input.addEventListener("input", (event) => {
+      const raw = event.target.value.trim();
+      if (raw === "") return;
+      const parsed = Number(raw);
+      // 越界值也先不提交：等失焦时再 clamp，避免中途数字跳动。
+      if (!Number.isFinite(parsed) || parsed < 0 || parsed > 10) return;
+      apply(parsed);
+    });
+
+    input.addEventListener("blur", () => {
+      const raw = input.value.trim();
+      const parsed = Number(raw);
+      if (raw === "" || !Number.isFinite(parsed)) {
+        // 空值视为「放弃修改」，恢复原值——而不是把它当成 0。
+        input.value = (isMin ? state.min : state.max).toFixed(2);
+        return;
+      }
+      apply(Math.max(0, Math.min(10, parsed)));
+      input.value = (isMin ? state.min : state.max).toFixed(2);
+    });
+
+    input.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") input.blur();
+    });
+  }
+  bindNumber($("minNum"), true);
+  bindNumber($("maxNum"), false);
+
+  // 滚轮微调（±0.01），这是参考文件里最好用的一个细节
+  function wheel(el, isMin) {
+    el.addEventListener("wheel", (e) => {
+      e.preventDefault();
+      const delta = (e.deltaY < 0 ? 0.01 : -0.01) * (e.shiftKey ? 10 : 1);
+      isMin
+        ? setRange(state.min + delta, state.max)
+        : setRange(state.min, state.max + delta);
+    }, { passive: false });
+  }
+  wheel($("minRange"), true);
+  wheel($("maxRange"), false);
+
+  // 长按连续步进
+  function hold(button, isMin, direction) {
+    let timer;
+    const step = () => (isMin
+      ? setRange(state.min + direction * 0.01, state.max)
+      : setRange(state.min, state.max + direction * 0.01));
+    button.addEventListener("pointerdown", (event) => {
+      event.preventDefault();
+      step();
+      timer = setInterval(step, 110);
+    });
+    const stop = () => clearInterval(timer);
+    button.addEventListener("pointerup", stop);
+    button.addEventListener("pointerleave", stop);
+    button.addEventListener("pointercancel", stop);
+  }
+  hold($("minMinus"), true, -1);
+  hold($("minPlus"), true, 1);
+  hold($("maxMinus"), false, -1);
+  hold($("maxPlus"), false, 1);
+
+  // 预设
+  document.querySelectorAll("#presets .chip").forEach((chip) => {
+    chip.addEventListener("click", () => {
+      const min = Number(chip.dataset.min);
+      const max = Number(chip.dataset.max);
+      state.min = min;
+      state.max = max;
+      render();
+    });
+  });
+
+  render();
+</script>
+</body>
+</html>

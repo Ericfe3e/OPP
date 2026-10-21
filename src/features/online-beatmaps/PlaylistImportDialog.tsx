@@ -1,19 +1,37 @@
 import * as Dialog from "@radix-ui/react-dialog";
-import { useState } from "react";
-import { AlertTriangle, ExternalLink, ListMusic, Loader2, RotateCcw, SkipForward, Undo2, X } from "lucide-react";
+import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useQueryClient } from "@tanstack/react-query";
+import { AlertTriangle, ExternalLink, Headphones, ListMusic, Loader2, Pause, RotateCcw, SearchX, SkipForward, Undo2, X } from "lucide-react";
 import { desktopApi } from "../../shared/lib/tauri";
 import { errorMessage } from "../../shared/lib/format";
 import type { OnlineBeatmapset, Ruleset } from "../../shared/types/osu";
-import { openCollectionDialog } from "../collections/events";
+import {
+  collectionEntriesKey,
+  collectionSummariesKey,
+  collectionsQueryKey,
+  useCollectionSummaries,
+} from "../collections/api";
+import { useSettings } from "../settings/api";
+import { normalizePreviewUrl } from "./filters";
+import { useAudioPreview } from "./useAudioPreview";
 import { usePlaylistImport } from "./usePlaylistImport";
 import {
+  ALL_DIFFICULTIES,
+  FULL_STAR_RANGE,
+  MAX_SEARCH_REQUESTS,
+  OSU_RATE_LIMIT_PER_MINUTE,
+  acceptAllCandidates,
   attentionRows,
   chooseRowCandidate,
+  filterRows,
+  pendingCandidateRows,
   searchProgress,
   summarizeRows,
   toggleRowSkipped,
   toCollectionCandidates,
+  type DifficultyScope,
   type PlaylistRow,
+  type PlaylistRowFilter,
 } from "./playlistImportModel";
 import "./playlistImport.css";
 
@@ -21,6 +39,7 @@ const STATUS_LABEL: Record<PlaylistRow["status"], string> = {
   pending: "待搜索",
   searching: "搜索中",
   matched: "已匹配",
+  uncertain: "待定",
   unmatched: "未找到",
   failed: "搜索失败",
 };
@@ -37,6 +56,154 @@ function scorePercent(score: number) {
   return `${Math.round(score * 100)}%`;
 }
 
+/** 星级取两位小数，与 osu! 的显示与接口精度一致。 */
+function roundStar(value: number): number {
+  return Math.round(value * 100) / 100;
+}
+
+function clampStar(value: number): number {
+  return roundStar(Math.min(FULL_STAR_RANGE.max, Math.max(FULL_STAR_RANGE.min, value)));
+}
+
+const STAR_PRESETS: Array<{ label: string; min: number; max: number }> = [
+  { label: "全部", min: 0, max: 10 },
+  { label: "4★以上", min: 4, max: 10 },
+  { label: "4–6★", min: 4, max: 6 },
+  { label: "5–7★", min: 5, max: 7 },
+  { label: "6★以上", min: 6, max: 10 },
+];
+
+/**
+ * 精确值输入。
+ *
+ * 用 text + draft 而不是 `type="number"`：number 输入框在敲下 `5.` 的瞬间会把它规范化成
+ * `5`，小数点被吃掉，输不进 `5.23`。draft 让输入过程保留原始文本，失焦后回显两位小数。
+ *
+ * 空值不作为 0 提交：清空输入框通常是"想重输"，此时立刻提交 0 会把另一端的边界也压下去。
+ */
+function StarNumberInput({ label, value, disabled, onChange }: {
+  label: string;
+  value: number;
+  disabled: boolean;
+  onChange: (value: number) => void;
+}) {
+  const [draft, setDraft] = useState<string | null>(null);
+  return <input
+    className="pl-star-value"
+    type="text"
+    inputMode="decimal"
+    aria-label={label}
+    disabled={disabled}
+    value={draft ?? value.toFixed(2)}
+    onChange={(event) => {
+      const raw = event.target.value;
+      setDraft(raw);
+      if (raw.trim() === "") return;
+      const parsed = Number.parseFloat(raw);
+      if (Number.isFinite(parsed)) onChange(parsed);
+    }}
+    onBlur={() => setDraft(null)}
+  />;
+}
+
+/**
+ * 一条星级轨道：步进按钮 + 滑块 + 精确值。
+ *
+ * 细节都来自原型：滚轮 ±0.01（Shift 加速到 0.1）、长按 ± 连续步进、滑块粗调。
+ * 从 0 调到 10 若只靠 0.01 步进太慢，Shift 加速是必需品。
+ */
+function StarTrack({ label, value, disabled, onChange }: {
+  label: string;
+  value: number;
+  disabled: boolean;
+  onChange: (value: number) => void;
+}) {
+  const rangeRef = useRef<HTMLInputElement | null>(null);
+  const holdRef = useRef<number | null>(null);
+  // 用 ref 拿最新回调：wheel 监听只挂一次，避免每次数值变化都重挂。
+  // 赋值必须放在 effect 里——渲染期间写 ref 会触发 react-hooks/refs。
+  const onChangeRef = useRef(onChange);
+  useEffect(() => {
+    onChangeRef.current = onChange;
+  }, [onChange]);
+
+  useEffect(() => {
+    const element = rangeRef.current;
+    if (!element) return;
+    const handleWheel = (event: WheelEvent) => {
+      if (disabled) return;
+      // React 的 onWheel 走 passive 监听，preventDefault 会被忽略，所以这里挂原生事件。
+      event.preventDefault();
+      const current = Number(element.value);
+      onChangeRef.current(current + (event.deltaY < 0 ? 1 : -1) * (event.shiftKey ? 0.1 : 0.01));
+    };
+    element.addEventListener("wheel", handleWheel, { passive: false });
+    return () => element.removeEventListener("wheel", handleWheel);
+  }, [disabled]);
+
+  const stopHold = () => {
+    if (holdRef.current !== null) {
+      window.clearInterval(holdRef.current);
+      holdRef.current = null;
+    }
+  };
+  useEffect(() => stopHold, []);
+
+  const startHold = (direction: number) => (event: ReactPointerEvent<HTMLButtonElement>) => {
+    event.preventDefault();
+    if (disabled) return;
+    const step = () => {
+      const current = Number(rangeRef.current?.value ?? value);
+      onChangeRef.current(current + direction * 0.01);
+    };
+    step();
+    holdRef.current = window.setInterval(step, 110);
+  };
+
+  return <div className="pl-star-track">
+    <span className="pl-star-caption">{label}</span>
+    <button
+      type="button" className="pl-star-step" disabled={disabled}
+      aria-label={`${label}减 0.01`}
+      onPointerDown={startHold(-1)} onPointerUp={stopHold}
+      onPointerLeave={stopHold} onPointerCancel={stopHold}
+    >−</button>
+    <input
+      ref={rangeRef} className="pl-star-slider" type="range"
+      aria-label={`${label}滑块`}
+      min={FULL_STAR_RANGE.min} max={FULL_STAR_RANGE.max} step={0.01}
+      value={value} disabled={disabled}
+      onChange={(event) => onChange(Number(event.target.value))}
+    />
+    <button
+      type="button" className="pl-star-step" disabled={disabled}
+      aria-label={`${label}加 0.01`}
+      onPointerDown={startHold(1)} onPointerUp={stopHold}
+      onPointerLeave={stopHold} onPointerCancel={stopHold}
+    >+</button>
+    <StarNumberInput label={label} value={value} disabled={disabled} onChange={onChange} />
+  </div>;
+}
+
+/** 星级分布轴：每个难度一个点，落在当前区间内的会点亮。 */
+function DifficultySpread({ stars, min, max }: { stars: number[]; min: number; max: number }) {
+  const position = (star: number) => `${Math.min(100, Math.max(0, star * 10))}%`;
+  return <div className="pl-spread" aria-hidden="true">
+    <div className="pl-spread-track" />
+    <div
+      className="pl-spread-fill"
+      style={{ left: position(min), width: `${Math.max(0, max - min) * 10}%` }}
+    />
+    <div className="pl-spread-dots">
+      {stars.map((star, index) => <i
+        key={`${star}-${index}`}
+        data-in={(star >= min && star <= max) || undefined}
+        style={{ left: position(star) }}
+      />)}
+    </div>
+  </div>;
+}
+
 function RowStatus({ row }: { row: PlaylistRow }) {
   if (row.status === "matched" && row.selected) {
     return <span className="pl-status" data-status="matched">{STATUS_LABEL.matched} {scorePercent(row.selected.score)}{row.manual ? " · 手动" : ""}</span>;
@@ -44,26 +211,30 @@ function RowStatus({ row }: { row: PlaylistRow }) {
   return <span className="pl-status" data-status={row.status}>{row.status === "searching" ? <><Loader2 className="pl-spin" />{STATUS_LABEL.searching}</> : STATUS_LABEL[row.status]}</span>;
 }
 
-/** 一行：歌单原条目 → 匹配结果 → 换选 / 排除。 */
-function ReviewRow({ row, onChange, onSkip, onRetry, onOpenSite }: {
+/** 一行：歌单原条目 → 匹配结果 → 换选 / 试听 / 排除。 */
+function ReviewRow({ row, playing, onChange, onSkip, onRetry, onPreview, onOpenSite }: {
   row: PlaylistRow;
+  playing: boolean;
   onChange: (beatmapsetId: number | null) => void;
   onSkip: () => void;
   onRetry: () => void;
+  onPreview: () => void;
   onOpenSite: (beatmapsetId: number) => void;
 }) {
   const selected = row.selected?.beatmapset ?? null;
   const cover = selected?.covers?.list ?? selected?.covers?.card ?? null;
+  const previewable = !!normalizePreviewUrl(selected?.preview_url);
   return <li className="pl-row" data-status={row.status} data-skipped={row.skipped || undefined}>
     <span className="pl-index" aria-hidden="true">{row.entry.line}</span>
     <div className="pl-source">
       <strong title={row.entry.title}>{row.entry.title}</strong>
-      <small>{row.entry.artist || "歌单未写歌手"}</small>
+      <small title={row.entry.artist || undefined}>{row.entry.artist || "歌单未写歌手"}</small>
     </div>
     <div className="pl-match">
       <RowStatus row={row} />
-      {row.status === "failed" && row.error ? <small className="pl-error">{row.error}</small> : null}
-      {!selected && row.status === "unmatched" ? <small className="pl-hint">{row.candidates.length ? "分数过低，需手动确认" : "搜索没有返回候选"}</small> : null}
+      {row.status === "failed" && row.error ? <small className="pl-error" title={row.error}>{row.error}</small> : null}
+      {row.status === "uncertain" ? <small className="pl-hint">有候选但分数不足，需手动确认</small> : null}
+      {row.status === "unmatched" ? <small className="pl-hint">搜索没有返回上架谱面</small> : null}
       {selected ? <div className="pl-selected">
         {cover ? <img src={cover} alt="" loading="lazy" /> : null}
         <span>
@@ -83,6 +254,15 @@ function ReviewRow({ row, onChange, onSkip, onRetry, onOpenSite }: {
           {setTitle(candidate.beatmapset)} — {candidate.beatmapset.creator}（{scorePercent(candidate.score)}）
         </option>)}
       </select> : null}
+      {selected ? <button
+        aria-label={playing ? `暂停试听 ${setTitle(selected)}` : `试听 ${setTitle(selected)}`}
+        aria-pressed={playing}
+        disabled={!previewable}
+        title={previewable ? (playing ? "暂停试听" : "试听") : "该谱面没有可用试听音频"}
+        onClick={onPreview}
+      >
+        {playing ? <Pause /> : <Headphones />}
+      </button> : null}
       {selected ? <button aria-label="在浏览器中打开该谱面" title="在浏览器打开" onClick={() => onOpenSite(selected.id)}><ExternalLink /></button> : null}
       {row.status === "failed" ? <button onClick={onRetry} title="重新搜索这一首"><RotateCcw /></button> : null}
       <button aria-pressed={row.skipped} onClick={onSkip} title={row.skipped ? "恢复收录" : "本次不收录"}>
@@ -107,78 +287,267 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
   onInputChange: (value: string) => void;
   onDone: () => void;
 }) {
-  const { rows, setRows, phase, playlistName, declaredTotal, unavailableCount, error, setError, start, retryRow, cancel, reset } = importer;
+  const { rows, setRows, phase, playlistName, declaredTotal, unavailableCount, error, setError, requestCount, start, retryRow, cancel, reset } = importer;
+  const [filter, setFilter] = useState<PlaylistRowFilter>("all");
+  const [scope, setScope] = useState<DifficultyScope>(ALL_DIFFICULTIES);
+  // 匹配出结果后把输入区折叠成一行摘要，垂直空间让给结果列表；「重新解析」可再展开。
+  const [inputExpanded, setInputExpanded] = useState(false);
+  const inputCollapsed = rows.length > 0 && !inputExpanded;
+  const settings = useSettings();
+  const preview = useAudioPreview(settings.data?.preview_volume ?? 65);
   const summary = summarizeRows(rows);
   const progress = searchProgress(rows);
   const busy = phase === "loading" || phase === "searching";
   const attention = attentionRows(rows);
-  const candidates = toCollectionCandidates(rows, ruleset);
+  // 全部难度与按范围筛过的都要算：差值就是「被星级条件挡掉的难度数」，需要如实告诉用户。
+  const allCandidates = toCollectionCandidates(rows, ruleset);
+  const candidates = toCollectionCandidates(rows, ruleset, scope);
+  const pending = pendingCandidateRows(rows);
+  const excluded = allCandidates.length - candidates.length;
+  const visible = filterRows(rows, filter);
 
-  const submit = () => {
-    if (!candidates.length) return;
-    // 落库沿用已有的收藏夹对话框：它负责选文件夹、创建文件夹与写入，
-    // 这里不重复实现写 collection.db 的逻辑。
-    openCollectionDialog(candidates);
-    onDone();
+  const availableStars = useMemo(
+    () => rows
+      .filter((row) => !row.skipped && row.selected)
+      .flatMap((row) => (row.selected?.beatmapset.beatmaps ?? []).map((beatmap) => beatmap.difficulty_rating))
+      .filter((rating): rating is number => Number.isFinite(rating)),
+    [rows],
+  );
+
+  const setScopeMode = (mode: DifficultyScope["mode"]) =>
+    setScope((current) => ({ ...current, mode }));
+
+  /**
+   * 改一端时推着另一端走，而不是交换。
+   *
+   * 交换会让正在拖的滑块突然跳到屏幕另一头；推挤则是"顶着走"，手指不会离开滑块。
+   * 任何一次数值改动都隐含"我要按范围收"，所以顺带切到 range 模式。
+   */
+  const setStarBound = (source: "min" | "max", value: number) => {
+    setScope((current) => {
+      const next = clampStar(value);
+      return source === "min"
+        ? { mode: "range", min: next, max: Math.max(next, current.max) }
+        : { mode: "range", min: Math.min(next, current.min), max: next };
+    });
+  };
+
+  const applyPreset = (min: number, max: number) =>
+    setScope(min === 0 && max === 10 ? { mode: "all", min, max } : { mode: "range", min, max });
+  const filters: Array<{
+    key: PlaylistRowFilter;
+    label: string;
+    count: number;
+    tone?: "ok" | "warn";
+  }> = [
+    { key: "all", label: "全部", count: summary.total },
+    { key: "selected", label: "已选", count: summary.selected, tone: "ok" },
+    { key: "uncertain", label: "待定", count: summary.uncertain, tone: summary.uncertain ? "warn" : undefined },
+    { key: "unmatched", label: "未找到", count: summary.unmatched },
+    { key: "failed", label: "搜索失败", count: summary.failed, tone: summary.failed ? "warn" : undefined },
+    { key: "skipped", label: "已排除", count: summary.skipped },
+  ];
+
+  const queryClient = useQueryClient();
+  const foldersQuery = useCollectionSummaries(rows.length > 0);
+  const writableFolders = useMemo(
+    () => (foldersQuery.data?.folders ?? []).filter((folder) => !folder.read_only),
+    [foldersQuery.data],
+  );
+  const [folderChoice, setFolderChoice] = useState<string | null>(null);
+  const [newFolderName, setNewFolderName] = useState("");
+  const [submitting, setSubmitting] = useState(false);
+  // 默认落到第一个可写收藏夹，与「加入收藏夹」对话框的原行为一致。
+  const targetFolderId = folderChoice ?? writableFolders[0]?.id ?? "";
+
+  /**
+   * 直接写入收藏夹，不再弹「加入收藏夹」对话框。
+   *
+   * 那个对话框原本做三件事：勾选难度、选文件夹、新建文件夹。第一件已经在本面板里做完了
+   * （星级范围 + 逐条换选），后两件压缩到 footer 的一行——几百首歌导完还要再过一道
+   * 二次确认，等于让用户把刚确认过的东西再确认一遍。
+   */
+  const submit = async () => {
+    if (!candidates.length || submitting) return;
+    setSubmitting(true);
+    setError(null);
+    try {
+      let target = targetFolderId;
+      if (!target) {
+        const name = newFolderName.trim();
+        if (!name) {
+          setError("请选择目标收藏夹，或填写新收藏夹名称。");
+          return;
+        }
+        target = (await desktopApi.createCollection(name, "")).id;
+      }
+      await desktopApi.addCollectionEntries(target, candidates);
+      await Promise.all([
+        queryClient.invalidateQueries({ queryKey: collectionSummariesKey }),
+        queryClient.invalidateQueries({ queryKey: collectionEntriesKey(target) }),
+        queryClient.invalidateQueries({ queryKey: collectionsQueryKey, exact: true }),
+      ]);
+      onDone();
+    } catch (caught) {
+      setError(errorMessage(caught));
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return <>
-    <div className="pl-input">
-      <label htmlFor="playlist-import-input">歌单链接或曲目列表</label>
-      <textarea
-        id="playlist-import-input"
-        value={input}
-        disabled={busy}
-        onChange={(event) => onInputChange(event.target.value)}
-        placeholder={"粘贴网易云歌单链接，例如 https://music.163.com/playlist?id=8671635818\n或直接粘贴歌词单，每行一首：\nOOPARTS - かめりあ\nDuplicity Shade - Sennzai / HyuN"}
-        rows={4}
-      />
-      <div className="pl-input-actions">
-        <small>识别到歌单链接时自动读取整张歌单；否则按「歌名 - 歌手」逐行解析。</small>
-        <button className="is-primary" disabled={busy || !input.trim()} onClick={() => void start(input)}>
-          <ListMusic />{busy ? "处理中…" : "解析并匹配"}
-        </button>
-      </div>
+    <div className="pl-input" data-collapsed={inputCollapsed || undefined}>
+      {inputCollapsed ? <div className="pl-input-collapsed">
+        <span>{playlistName ?? "粘贴的曲目列表"} · {declaredTotal ?? rows.length} 首</span>
+        <button onClick={() => setInputExpanded(true)}>重新解析</button>
+      </div> : <>
+        <label htmlFor="playlist-import-input">歌单链接或曲目列表</label>
+        <textarea
+          id="playlist-import-input"
+          value={input}
+          disabled={busy}
+          onChange={(event) => onInputChange(event.target.value)}
+          placeholder={"粘贴网易云歌单链接，例如 https://music.163.com/playlist?id=8671635818\n或直接粘贴歌词单，每行一首：\nOOPARTS - かめりあ\nDuplicity Shade - Sennzai / HyuN"}
+          rows={4}
+        />
+        <div className="pl-input-actions">
+          <small>识别到歌单链接时自动读取整张歌单；否则按「歌名 - 歌手」逐行解析。歌单很长的话，建议单次导入不超过 <strong>600 首</strong>——超出请求上限会自动停下，分批导入更稳。</small>
+          <button className="is-primary" disabled={busy || !input.trim()} onClick={() => { setInputExpanded(false); void start(input); }}>
+            <ListMusic />{busy ? "处理中…" : "解析并匹配"}
+          </button>
+        </div>
+      </>}
     </div>
 
     {error ? <p className="online-notice" role="alert">{error}<button onClick={() => setError(null)}>知道了</button></p> : null}
 
     {playlistName || rows.length ? <div className="pl-meta">
       <span>{playlistName ?? "粘贴的曲目列表"} · 共 {declaredTotal ?? rows.length} 首{unavailableCount ? ` · ${unavailableCount} 首因下架等原因未能读取` : ""}</span>
-      {phase === "searching" ? <span role="status">搜索中 {progress.done}/{progress.total}<progress max={progress.total || 1} value={progress.done} /></span> : null}
+      <span className="pl-meta-right">
+        {requestCount ? <span title={`osu! 接口限流约 ${OSU_RATE_LIMIT_PER_MINUTE} 次/分钟；本次导入上限 ${MAX_SEARCH_REQUESTS} 次，超出或连续失败会自动停止。`}>已请求 {requestCount} 次</span> : null}
+        {phase === "searching" ? <span role="status">搜索中 {progress.done}/{progress.total}<progress max={progress.total || 1} value={progress.done} /></span> : null}
+      </span>
     </div> : null}
 
     {rows.length ? <>
-      <ul className="pl-summary" aria-label="匹配汇总">
-        <li data-tone="ok">已选 <strong>{summary.selected}</strong></li>
-        <li data-tone={summary.unmatched ? "warn" : undefined}>未找到 <strong>{summary.unmatched}</strong></li>
-        <li data-tone={summary.failed ? "warn" : undefined}>搜索失败 <strong>{summary.failed}</strong></li>
-        <li>已排除 <strong>{summary.skipped}</strong></li>
-      </ul>
+      <div className="pl-summary" role="group" aria-label="按匹配状态筛选">
+        {filters.map((item) => <button
+          key={item.key}
+          aria-pressed={filter === item.key}
+          data-active={filter === item.key || undefined}
+          data-tone={item.tone}
+          onClick={() => setFilter(item.key)}
+        >{item.label} <strong>{item.count}</strong></button>)}
+      </div>
+
+      <div className="pl-batch">
+        <div className="pl-scope-modes" role="radiogroup" aria-label="收藏哪些难度">
+          <label>
+            <input
+              type="radio" name="difficulty-scope"
+              checked={scope.mode === "all"}
+              onChange={() => setScopeMode("all")}
+            />
+            全部难度
+          </label>
+          <label>
+            <input
+              type="radio" name="difficulty-scope"
+              checked={scope.mode === "range"}
+              onChange={() => setScopeMode("range")}
+            />
+            仅星级范围
+          </label>
+        </div>
+        <div className="pl-star-presets">
+          {STAR_PRESETS.map((preset) => <button
+            key={preset.label}
+            aria-pressed={scope.min === preset.min && scope.max === preset.max}
+            data-active={(scope.min === preset.min && scope.max === preset.max) || undefined}
+            onClick={() => applyPreset(preset.min, preset.max)}
+          >{preset.label}</button>)}
+        </div>
+        <button
+          disabled={!pending.length}
+          onClick={() => setRows((current) => acceptAllCandidates(current))}
+          title="把「有候选但分数不够」的曲目按第一个候选直接收下，之后仍可在列表里逐条改回"
+        >收下待定{pending.length ? ` · ${pending.length}` : ""}</button>
+      </div>
+
+      {/* 「全部难度」时轨道本来就是禁用的，整块隐藏，把高度还给列表。 */}
+      {scope.mode === "range" ? <div className="pl-tracks">
+        <StarTrack
+          label="最低星级" value={scope.min} disabled={scope.mode !== "range"}
+          onChange={(value) => setStarBound("min", value)}
+        />
+        <StarTrack
+          label="最高星级" value={scope.max} disabled={scope.mode !== "range"}
+          onChange={(value) => setStarBound("max", value)}
+        />
+      </div> : null}
+
+      {/* 分布轴压成一条细条：区间数字与排除数在 footer 主按钮上都有，不再为图例单开一行。 */}
+      {availableStars.length ? <div className="pl-distribution">
+        <DifficultySpread stars={availableStars} min={scope.min} max={scope.max} />
+      </div> : null}
+
+      {preview.error ? <p className="online-notice" role="status">{preview.error}<button onClick={preview.clearError}>知道了</button></p> : null}
 
       {attention.length ? <p className="pl-attention" role="status">
-        <AlertTriangle />有 {attention.length} 首没有确定结果，已在上方列表中标记。它们不会被写入收藏夹，请逐条确认或改选。
+        <AlertTriangle />
+        有 {attention.length} 首需要确认（{[summary.uncertain ? `待定 ${summary.uncertain}` : null, summary.unmatched ? `未找到 ${summary.unmatched}` : null, summary.failed ? `失败 ${summary.failed}` : null].filter(Boolean).join(" · ")}），它们不会被自动写入收藏夹。{summary.uncertain ? "待定的可以点右侧「收下待定」批量收下。" : ""}
       </p> : null}
 
-      <ul className="pl-rows">
-        {rows.map((row) => <ReviewRow
+      {visible.length ? <ul className="pl-rows">
+        {visible.map((row) => <ReviewRow
           key={row.key}
           row={row}
+          playing={preview.playingId !== null && preview.playingId === row.selected?.beatmapset.id}
           onChange={(beatmapsetId) => setRows((current) => chooseRowCandidate(current, row.key, beatmapsetId))}
           onSkip={() => setRows((current) => toggleRowSkipped(current, row.key))}
           onRetry={() => void retryRow(row.key)}
+          onPreview={() => { if (row.selected) preview.toggle(row.selected.beatmapset.id, row.selected.beatmapset.preview_url); }}
           onOpenSite={(id) => { void desktopApi.openExternal(`https://osu.ppy.sh/beatmapsets/${id}`).catch((caught) => setError(errorMessage(caught))); }}
         />)}
-      </ul>
-    </> : <p className="online-empty">还没有解析任何曲目。粘贴链接或列表后点「解析并匹配」。</p>}
+      </ul> : <div className="pl-empty">
+        <SearchX aria-hidden="true" />
+        <strong>{filter === "all" ? "暂时没有可查看的曲目" : "当前筛选下没有曲目"}</strong>
+        <small>{filter === "all" ? "解析歌单后，这里会逐行显示匹配结果。" : "换一个筛选条件，或点「全部」查看所有条目。"}</small>
+      </div>}
+    </> : <div className="pl-empty">
+      <ListMusic aria-hidden="true" />
+      <strong>还没有解析任何曲目</strong>
+      <small>粘贴链接或列表后点「解析并匹配」，这里会逐行显示匹配结果。</small>
+    </div>}
 
     <footer className="pl-footer">
       <div>
         {busy ? <button onClick={cancel}>停止匹配</button> : null}
         {rows.length && !busy ? <button onClick={reset}><X />清空</button> : null}
       </div>
-      <button className="is-primary" disabled={!candidates.length} onClick={submit}>
-        加入收藏夹 · {summary.selected} 首（{candidates.length} 个难度）
+      {rows.length ? <div className="pl-target">
+        <label>
+          <span>目标收藏夹</span>
+          <select
+            value={targetFolderId}
+            disabled={busy || submitting}
+            onChange={(event) => { setFolderChoice(event.target.value); setNewFolderName(""); }}
+          >
+            {writableFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
+            <option value="">＋ 新建收藏夹…</option>
+          </select>
+        </label>
+        {targetFolderId === "" ? <input
+          className="pl-target-name"
+          aria-label="新收藏夹名称"
+          value={newFolderName}
+          onChange={(event) => setNewFolderName(event.target.value)}
+          placeholder="例如：想练的流图"
+        /> : null}
+        {foldersQuery.isError ? <button onClick={() => void foldersQuery.refetch()} title="读取收藏夹失败，点击重试">重试</button> : null}
+      </div> : null}
+      <button className="is-primary" disabled={!candidates.length || submitting} onClick={() => void submit()}>
+        {submitting ? "正在写入…" : `加入收藏夹 · ${summary.selected} 首（${candidates.length} 个难度${excluded > 0 ? `，另 ${excluded} 个被星级条件排除` : ""}）`}
       </button>
     </footer>
   </>;

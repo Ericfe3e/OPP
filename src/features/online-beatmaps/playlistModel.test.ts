@@ -3,6 +3,7 @@ import type { OnlineBeatmapset } from "../../shared/types/osu";
 import {
   MATCH_CONFIDENCE_THRESHOLD,
   buildPlaylistSearchPlans,
+  durationPenalty,
   matchScore,
   normalizeSongText,
   parsePlaylistId,
@@ -272,13 +273,77 @@ describe("best candidate picking", () => {
     expect(picked?.score).toBeGreaterThanOrEqual(MATCH_CONFIDENCE_THRESHOLD);
   });
 
-  it("accepts an exact title even when the artist is written completely differently", () => {
-    // 标题是主键：歌手写法差异大时，标题全等仍然应当通过。
+  it("does not auto-accept an exact title when the artist is completely different", () => {
+    // 同名不同曲：标题罗马字后完全一样，实际是两位不同艺人的不同作品。
+    // 0.75 × 0.6 = 0.45，低于自动收录阈值，退化成「待确认」。
     const picked = pickBestCandidate(entry, [
       beatmapset({ id: 1, title: "RPG", artist: "Someone Else Entirely" }),
     ]);
-    expect(picked?.score).toBeCloseTo(0.75, 5);
-    expect(picked).not.toBeNull();
+    expect(picked).toBeNull();
+  });
+
+  it("keeps the candidate available for manual picking even when rejected", () => {
+    const other = beatmapset({ id: 1, title: "REFLECTION", artist: "東京女子流" });
+    const ranked = rankCandidates(
+      { title: "REFLECTION", artist: "Batsu / Rekanan", line: 1 },
+      [other],
+    );
+    // 不自动收录，但仍要给用户一个可以手选的候选，否则「未找到」里什么都没有。
+    expect(ranked).toHaveLength(1);
+    expect(ranked[0].score).toBeCloseTo(0.45, 5);
+  });
+});
+
+describe("duration and artist penalties", () => {
+  const makeSet = (lengths: number[]) => beatmapset({
+    id: 9,
+    title: "RPG",
+    artist: "Yooh",
+    beatmaps: lengths.map((length, index) => ({
+      id: 90 + index,
+      beatmapset_id: 9,
+      difficulty_rating: 4 + index,
+      mode: "osu",
+      status: "ranked",
+      total_length: length,
+      version: `Diff ${index}`,
+    })),
+  });
+
+  it("ignores duration when the entry has none", () => {
+    expect(durationPenalty(undefined, makeSet([200]))).toBe(1);
+  });
+
+  it("does not punish a match within the platform jitter window", () => {
+    // 3:20 的曲子，谱面 200 秒，差 0。
+    expect(durationPenalty(200_000, makeSet([200]))).toBe(1);
+    expect(durationPenalty(213_000, makeSet([200]))).toBe(1);
+  });
+
+  it("penalises a clip-sized difference but still keeps the song", () => {
+    // 用户决策：TV Size 算同一首歌，所以只降权，不判死。
+    expect(durationPenalty(260_000, makeSet([200]))).toBeCloseTo(0.85, 5);
+  });
+
+  it("punishes a difference that suggests another song entirely", () => {
+    expect(durationPenalty(400_000, makeSet([200]))).toBeCloseTo(0.25, 5);
+  });
+
+  it("compares against the closest difficulty, so a TV Size map still matches the full song", () => {
+    // 谱面集同时有 90 秒的 TV Size 与 240 秒的完整版。
+    expect(durationPenalty(85_000, makeSet([90, 240]))).toBe(1);
+    expect(durationPenalty(240_000, makeSet([90, 240]))).toBe(1);
+  });
+
+  it("multiplies both penalties instead of letting one cancel the other", () => {
+    const set = makeSet([200]);
+    const score = matchScore(
+      // 标题全等、歌手零匹配、时长差 60 秒
+      { title: "RPG", artist: "Batsu", line: 1, durationMs: 260_000 },
+      set,
+    );
+    // 0.75 × 0.6（歌手）× 0.85（时长）
+    expect(score).toBeCloseTo(0.3825, 4);
   });
 });
 
