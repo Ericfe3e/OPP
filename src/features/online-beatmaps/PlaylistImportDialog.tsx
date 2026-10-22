@@ -526,17 +526,21 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
         {rows.length && !busy ? <button onClick={reset}><X />清空</button> : null}
       </div>
       {rows.length ? <div className="pl-target">
-        <label>
-          <span>目标收藏夹</span>
-          <select
-            value={targetFolderId}
-            disabled={busy || submitting}
-            onChange={(event) => { setFolderChoice(event.target.value); setNewFolderName(""); }}
-          >
-            {writableFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
-            <option value="">＋ 新建收藏夹…</option>
-          </select>
-        </label>
+        {/*
+          标签必须用 htmlFor 显式关联，不能把 select 包在 label 里：
+          包起来时点文字只会让下拉获得焦点，不会展开列表，用户会以为"点不动"。
+        */}
+        <label htmlFor="pl-target-folder">目标收藏夹</label>
+        <select
+          id="pl-target-folder"
+          value={targetFolderId}
+          // 搜索与选目标文件夹互不影响，只在真正写入时锁住，避免用户以为控件坏了。
+          disabled={submitting}
+          onChange={(event) => { setFolderChoice(event.target.value); setNewFolderName(""); }}
+        >
+          {writableFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
+          <option value="">＋ 新建收藏夹…</option>
+        </select>
         {targetFolderId === "" ? <input
           className="pl-target-name"
           aria-label="新收藏夹名称"
