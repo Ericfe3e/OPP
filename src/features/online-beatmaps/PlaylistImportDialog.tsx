@@ -1,7 +1,7 @@
 import * as Dialog from "@radix-ui/react-dialog";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ExternalLink, Headphones, ListMusic, Loader2, Pause, RotateCcw, SearchX, SkipForward, Undo2, X } from "lucide-react";
+import { AlertTriangle, ExternalLink, Headphones, ListMusic, Loader2, Pause, Play, RotateCcw, SearchX, SkipForward, Undo2, X } from "lucide-react";
 import { desktopApi } from "../../shared/lib/tauri";
 import { errorMessage } from "../../shared/lib/format";
 import type { OnlineBeatmapset, Ruleset } from "../../shared/types/osu";
@@ -18,7 +18,6 @@ import { usePlaylistImport } from "./usePlaylistImport";
 import {
   ALL_DIFFICULTIES,
   FULL_STAR_RANGE,
-  MAX_SEARCH_REQUESTS,
   OSU_RATE_LIMIT_PER_MINUTE,
   acceptAllCandidates,
   attentionRows,
@@ -287,7 +286,7 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
   onInputChange: (value: string) => void;
   onDone: () => void;
 }) {
-  const { rows, setRows, phase, playlistName, declaredTotal, unavailableCount, error, setError, requestCount, start, retryRow, cancel, reset } = importer;
+  const { rows, setRows, phase, playlistName, declaredTotal, unavailableCount, error, setError, requestCount, cooldownLeft, start, retryRow, resume, cancel, reset } = importer;
   const [filter, setFilter] = useState<PlaylistRowFilter>("all");
   const [scope, setScope] = useState<DifficultyScope>(ALL_DIFFICULTIES);
   // 匹配出结果后把输入区折叠成一行摘要，垂直空间让给结果列表；「重新解析」可再展开。
@@ -313,6 +312,14 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
       .filter((rating): rating is number => Number.isFinite(rating)),
     [rows],
   );
+
+  /**
+   * 「继续导入」只在还有未完成的行时出现。
+   *
+   * 被限流打断、断网打断、或用户自己按了「停止匹配」，剩下的行都会退回 `pending`；
+   * 搜索出错的行是 `failed`。两者都该能接着搜，不必从头再来一遍。
+   */
+  const resumable = rows.filter((row) => row.status === "pending" || row.status === "failed").length;
 
   const setScopeMode = (mode: DifficultyScope["mode"]) =>
     setScope((current) => ({ ...current, mode }));
@@ -411,7 +418,7 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
           rows={4}
         />
         <div className="pl-input-actions">
-          <small>识别到歌单链接时自动读取整张歌单；否则按「歌名 - 歌手」逐行解析。歌单很长的话，建议单次导入不超过 <strong>600 首</strong>——超出请求上限会自动停下，分批导入更稳。</small>
+          <small>识别到歌单链接时自动读取整张歌单；否则按「歌名 - 歌手」逐行解析。歌单很长时中途可能被接口限流，面板会暂停并保留已完成的匹配，点「继续导入」就能接着往下搜。</small>
           <button className="is-primary" disabled={busy || !input.trim()} onClick={() => { setInputExpanded(false); void start(input); }}>
             <ListMusic />{busy ? "处理中…" : "解析并匹配"}
           </button>
@@ -424,7 +431,7 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
     {playlistName || rows.length ? <div className="pl-meta">
       <span>{playlistName ?? "粘贴的曲目列表"} · 共 {declaredTotal ?? rows.length} 首{unavailableCount ? ` · ${unavailableCount} 首因下架等原因未能读取` : ""}</span>
       <span className="pl-meta-right">
-        {requestCount ? <span title={`osu! 接口限流约 ${OSU_RATE_LIMIT_PER_MINUTE} 次/分钟；本次导入上限 ${MAX_SEARCH_REQUESTS} 次，超出或连续失败会自动停止。`}>已请求 {requestCount} 次</span> : null}
+        {requestCount ? <span title={`osu! 接口限流约 ${OSU_RATE_LIMIT_PER_MINUTE} 次/分钟；被限流会暂停核对，已完成的匹配保留，稍后点「继续导入」可接着搜。`}>已请求 {requestCount} 次</span> : null}
         {phase === "searching" ? <span role="status">搜索中 {progress.done}/{progress.total}<progress max={progress.total || 1} value={progress.done} /></span> : null}
       </span>
     </div> : null}
@@ -523,6 +530,13 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
     <footer className="pl-footer">
       <div>
         {busy ? <button onClick={cancel}>停止匹配</button> : null}
+        {!busy && resumable > 0 ? <button
+          disabled={cooldownLeft > 0}
+          onClick={() => void resume()}
+          title={cooldownLeft > 0
+            ? `接口限流冷却中，还需等待 ${cooldownLeft} 秒`
+            : `接着搜索剩下的 ${resumable} 首，已完成的匹配不会重做`}
+        ><Play />{cooldownLeft > 0 ? `限流等待 ${cooldownLeft}s` : "继续导入"}</button> : null}
         {rows.length && !busy ? <button onClick={reset}><X />清空</button> : null}
       </div>
       {rows.length ? <div className="pl-target">

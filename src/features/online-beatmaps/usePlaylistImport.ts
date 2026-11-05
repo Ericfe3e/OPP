@@ -1,4 +1,4 @@
-import { useCallback, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { desktopApi } from "../../shared/lib/tauri";
 import { errorMessage } from "../../shared/lib/format";
 import type { OnlineBeatmapset, Ruleset } from "../../shared/types/osu";
@@ -10,7 +10,8 @@ import {
 } from "./playlistModel";
 import {
   MAX_CONSECUTIVE_FAILURES,
-  MAX_SEARCH_REQUESTS,
+  MAX_RATE_LIMIT_HITS,
+  RATE_LIMIT_COOLDOWN_MS,
   applySearchResult,
   createRows,
   entriesFromTracks,
@@ -55,7 +56,7 @@ async function runPool<T>(
   await Promise.all(runners);
 }
 
-export type PlaylistStopReason = "rate-limit" | "too-many-requests" | "network";
+export type PlaylistStopReason = "rate-limit" | "network";
 
 export function usePlaylistImport(ruleset: Ruleset) {
   const [rows, setRows] = useState<PlaylistRow[]>([]);
@@ -64,9 +65,17 @@ export function usePlaylistImport(ruleset: Ruleset) {
   const [declaredTotal, setDeclaredTotal] = useState<number | null>(null);
   const [unavailableCount, setUnavailableCount] = useState(0);
   const [error, setError] = useState<string | null>(null);
-  /** 本轮已发出的请求数，用于界面提示与上限判断。 */
+  /** 本轮已发出的请求数，用于界面提示。 */
   const [requestCount, setRequestCount] = useState(0);
   const [stopReason, setStopReason] = useState<PlaylistStopReason | null>(null);
+  /**
+   * 限流冷却剩余秒数。大于 0 时「继续导入」禁用并显示倒计时，
+   * 否则用户一点就又会连撞 429，等于白等。
+   *
+   * 放在 hook 而不是面板里：面板关闭时 Radix 会卸载子树，
+   * 放里面会让倒计时跟着停，再打开时又得从头等。
+   */
+  const [cooldownLeft, setCooldownLeft] = useState(0);
   /**
    * 运行令牌。每次开始或取消都会自增，异步回调只在自己仍是当前令牌时写状态。
    * 这样用户中途换歌单或关闭面板时，上一轮迟到的搜索结果不会写进新一轮的行里。
@@ -75,15 +84,33 @@ export function usePlaylistImport(ruleset: Ruleset) {
   /** 计数器用 ref：state 更新是异步的，并发 worker 里必须读到即时值。 */
   const requestRef = useRef(0);
   const failureRef = useRef(0);
+  /** 连续「请求过于频繁」的次数。成功一次就清零。 */
+  const rateLimitRef = useRef(0);
   /** 熔断开关。置位后所有 worker 在下一个检查点退出。 */
   const stopRef = useRef(false);
 
-  const halt = useCallback((reason: PlaylistStopReason, message: string) => {
-    stopRef.current = true;
-    setStopReason(reason);
-    setError(message);
-    setPhase("done");
-  }, []);
+  const halt = useCallback(
+    (reason: PlaylistStopReason, message: string, cooldownMs = 0) => {
+      stopRef.current = true;
+      setStopReason(reason);
+      if (cooldownMs > 0) setCooldownLeft(Math.ceil(cooldownMs / 1000));
+      setError(message);
+      setPhase("done");
+      // 停在半路的行要退回「待搜索」。否则界面一直显示「搜索中」，
+      // 而「继续导入」也认不出它们——看起来就像卡住了。
+      setRows((current) =>
+        current.map((row) => (row.status === "searching" ? { ...row, status: "pending" } : row)),
+      );
+    },
+    [],
+  );
+
+  /** 每秒把冷却减一，减到 0 按钮自动恢复可用。 */
+  useEffect(() => {
+    if (cooldownLeft <= 0) return;
+    const timer = window.setTimeout(() => setCooldownLeft((value) => Math.max(0, value - 1)), 1000);
+    return () => window.clearTimeout(timer);
+  }, [cooldownLeft]);
 
   /**
    * 逐级搜索一首歌：按「精确 → 宽松」的计划依次尝试，第一次拿到可信匹配就停。
@@ -99,18 +126,12 @@ export function usePlaylistImport(ruleset: Ruleset) {
       let lastError: unknown = null;
       for (const plan of plans) {
         if (token !== runRef.current || stopRef.current) return;
-        if (requestRef.current >= MAX_SEARCH_REQUESTS) {
-          halt(
-            "too-many-requests",
-            `本次导入已发出 ${MAX_SEARCH_REQUESTS} 次请求，为保护接口额度已停止核对。已完成的匹配结果保留，可直接继续使用或下次接着导。`,
-          );
-          return;
-        }
         try {
           const page = await desktopApi.searchOnlineBeatmapsets(plan.query);
           requestRef.current += 1;
           setRequestCount(requestRef.current);
           failureRef.current = 0;
+          rateLimitRef.current = 0;
           collected.push(...(page.beatmapsets ?? []));
           const confident = pickBestCandidate(
             row.entry,
@@ -120,20 +141,27 @@ export function usePlaylistImport(ruleset: Ruleset) {
         } catch (caught) {
           requestRef.current += 1;
           setRequestCount(requestRef.current);
-          failureRef.current += 1;
           lastError = caught;
           const message = errorMessage(caught);
           if (isRateLimitError(message)) {
+            rateLimitRef.current += 1;
+            // 次数没到就当作偶发限流，跳过这一级继续降级——一次 429 就全停，
+            // 会让长歌单永远卡在中间那一小段。
+            if (rateLimitRef.current < MAX_RATE_LIMIT_HITS) continue;
             halt(
               "rate-limit",
-              "osu! 接口返回「请求过于频繁」（429），已停止核对。约 1 分钟后重新点「解析并匹配」即可继续，已完成的匹配结果不受影响。",
+              `osu! 接口连续 ${MAX_RATE_LIMIT_HITS} 次返回「请求过于频繁」（429），这一分钟的额度已经用完。已完成的匹配结果保留，等 ${Math.round(RATE_LIMIT_COOLDOWN_MS / 1000)} 秒后点「继续导入」即可接着往下搜。`,
+              RATE_LIMIT_COOLDOWN_MS,
             );
             return;
           }
+          // 限流之外的失败才是链路问题，计入连续失败；成功一次会清零。
+          rateLimitRef.current = 0;
+          failureRef.current += 1;
           if (failureRef.current >= MAX_CONSECUTIVE_FAILURES) {
             halt(
               "network",
-              `连续 ${MAX_CONSECUTIVE_FAILURES} 次请求失败，已停止核对，避免继续发出注定失败的请求。请检查网络或代理后重试。最后一次错误：${message}`,
+              `连续 ${MAX_CONSECUTIVE_FAILURES} 次请求失败，已暂停核对，避免继续发出注定失败的请求。请检查网络或代理后点「继续导入」重试。最后一次错误：${message}`,
             );
             return;
           }
@@ -162,7 +190,15 @@ export function usePlaylistImport(ruleset: Ruleset) {
         setRows((current) => markRowSearching(current, row.key));
         await searchOne(row, token);
       });
-      if (token === runRef.current) setPhase("done");
+      if (token !== runRef.current) return;
+      // 熔断收尾：还有 worker 可能是在 halt 之后才落地状态更新，这里统一把
+      // 「搜索中」退回「待搜索」，保证界面上不会留下永远转圈的行。
+      if (stopRef.current) {
+        setRows((current) =>
+          current.map((row) => (row.status === "searching" ? { ...row, status: "pending" } : row)),
+        );
+      }
+      setPhase("done");
     },
     [searchOne],
   );
@@ -179,8 +215,10 @@ export function usePlaylistImport(ruleset: Ruleset) {
       stopRef.current = false;
       requestRef.current = 0;
       failureRef.current = 0;
+      rateLimitRef.current = 0;
       setRequestCount(0);
       setStopReason(null);
+      setCooldownLeft(0);
       setError(null);
       setRows([]);
       setPlaylistName(null);
@@ -239,13 +277,43 @@ export function usePlaylistImport(ruleset: Ruleset) {
     setRows((current) => current.map((row) => (row.status === "searching" ? { ...row, status: "pending" } : row)));
   }, []);
 
+  /**
+   * 继续导入：只重跑还没出结果的行，已完成的匹配原样保留。
+   *
+   * 「没出结果」包括两类：还没搜过的 `pending`，和搜到一半出错的 `failed`。
+   * 被限流或断网打断时，用户不该丢掉已经花掉的请求，也不该把整张歌单从头再搜一遍；
+   * 网络恢复后一次性重试所有失败项，也比逐条点重试图标现实。
+   *
+   * `requestCount` 是本次会话的累计值，继续时不清零——它反映的是真实发出的请求量。
+   */
+  const resume = useCallback(async () => {
+    const targets = rows.filter((row) => row.status === "pending" || row.status === "failed");
+    if (!targets.length) return;
+    if (cooldownLeft > 0) {
+      setError(`接口仍在限流，请再等 ${cooldownLeft} 秒后点「继续导入」。`);
+      return;
+    }
+    const token = runRef.current + 1;
+    runRef.current = token;
+    stopRef.current = false;
+    failureRef.current = 0;
+    rateLimitRef.current = 0;
+    setStopReason(null);
+    setCooldownLeft(0);
+    setError(null);
+    setPhase("searching");
+    await searchAll(targets, token);
+  }, [rows, cooldownLeft, searchAll]);
+
   const reset = useCallback(() => {
     runRef.current += 1;
     stopRef.current = true;
     requestRef.current = 0;
     failureRef.current = 0;
+    rateLimitRef.current = 0;
     setRequestCount(0);
     setStopReason(null);
+    setCooldownLeft(0);
     setRows([]);
     setPhase("idle");
     setPlaylistName(null);
@@ -265,8 +333,10 @@ export function usePlaylistImport(ruleset: Ruleset) {
     setError,
     requestCount,
     stopReason,
+    cooldownLeft,
     start,
     retryRow,
+    resume,
     cancel,
     reset,
   };

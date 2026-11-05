@@ -174,6 +174,54 @@ describe("PlaylistImportDialog", () => {
     expect(search.mock.calls.length).toBeLessThan(18);
   });
 
+  it("offers to resume once the network recovers", async () => {
+    let calls = 0;
+    const search = vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockImplementation(async () => {
+      calls += 1;
+      if (calls <= 5) throw new Error("connect timeout");
+      return { beatmapsets: [duplicity] };
+    });
+    const user = userEvent.setup();
+    renderDialog();
+    await user.click(screen.getByRole("button", { name: "歌单导入" }));
+    await user.type(
+      screen.getByLabelText("歌单链接或曲目列表"),
+      ["a - one", "b - two", "c - three", "d - four", "e - five", "f - six"].join("\n"),
+    );
+    await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
+
+    await waitFor(() => expect(screen.getByText(/连续 5 次请求失败/)).toBeTruthy());
+    const resume = screen.getByRole("button", { name: /继续导入/ }) as HTMLButtonElement;
+    expect(resume.disabled).toBe(false);
+
+    // 继续时只补没出结果的行，不该把整张歌单从头再搜一遍。
+    const before = search.mock.calls.length;
+    await user.click(resume);
+    await waitFor(() => expect(search.mock.calls.length).toBeGreaterThan(before));
+    // 恢复后提示清掉，按钮也随剩余行归零而消失。
+    await waitFor(() => expect(screen.queryByText(/连续 5 次请求失败/)).toBeNull());
+    expect(screen.queryByRole("button", { name: /继续导入/ })).toBeNull();
+  });
+
+  it("pauses on repeated rate limiting and shows the cooldown", async () => {
+    vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockRejectedValue(
+      new Error("429 Too Many Requests"),
+    );
+    const user = userEvent.setup();
+    renderDialog();
+    await user.click(screen.getByRole("button", { name: "歌单导入" }));
+    await user.type(
+      screen.getByLabelText("歌单链接或曲目列表"),
+      ["a - one", "b - two", "c - three"].join("\n"),
+    );
+    await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
+
+    // 单次 429 不中断，连着 3 次才判定额度用尽。
+    await waitFor(() => expect(screen.getByText(/连续 3 次返回/)).toBeTruthy());
+    const cooldown = screen.getByRole("button", { name: /限流等待/ }) as HTMLButtonElement;
+    expect(cooldown.disabled).toBe(true);
+  });
+
   it("offers all difficulties by default and a star range on demand", async () => {
     const user = await openWithPlaylist([multiDifficulty]);
     await screen.findByText(/已匹配/);
