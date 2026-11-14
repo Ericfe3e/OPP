@@ -1,8 +1,11 @@
-import * as Dialog from "@radix-ui/react-dialog";
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
+import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { AlertTriangle, ExternalLink, Headphones, ListMusic, Loader2, Pause, Play, RotateCcw, SearchX, SkipForward, Undo2, X } from "lucide-react";
+import { useMode } from "../../app/ModeContext";
+import { PageHeader } from "../../shared/components/PageHeader";
 import { desktopApi } from "../../shared/lib/tauri";
+import { usePlaylistImportSession, type PlaylistImportSession } from "./PlaylistImportContext";
 import { errorMessage } from "../../shared/lib/format";
 import type { OnlineBeatmapset, Ruleset } from "../../shared/types/osu";
 import {
@@ -276,8 +279,8 @@ type PlaylistImporter = ReturnType<typeof usePlaylistImport>;
 /**
  * 面板内容。
  *
- * 状态（`importer` 与输入框文本）由外层持有：Radix 的 Dialog.Content 在关闭时会
- * 卸载子树，若把 hook 放在这里，用户误关一次面板就会丢掉整轮匹配结果。
+ * 状态（`importer` 与输入框文本）由路由外层的 `PlaylistImportProvider` 持有：
+ * 页面随路由切换卸载时，匹配进度与已确认的结果都不丢（E2E 实测过的痛点）。
  */
 function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDone }: {
   ruleset: Ruleset;
@@ -375,7 +378,7 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
    * 二次确认，等于让用户把刚确认过的东西再确认一遍。
    */
   const submit = async () => {
-    if (!candidates.length || submitting) return;
+    if (!candidates.length || submitting || busy) return;
     setSubmitting(true);
     setError(null);
     try {
@@ -403,7 +406,7 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
   };
 
   return <>
-    <div className="pl-input" data-collapsed={inputCollapsed || undefined}>
+    <div className="pl-input" data-page-guide-pl-input="true" data-collapsed={inputCollapsed || undefined}>
       {inputCollapsed ? <div className="pl-input-collapsed">
         <span>{playlistName ?? "粘贴的曲目列表"} · {declaredTotal ?? rows.length} 首</span>
         <button onClick={() => setInputExpanded(true)}>重新解析</button>
@@ -436,6 +439,8 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
       </span>
     </div> : null}
 
+    {/* 结果区常驻包裹层：页面引导的「逐行确认」步骤 target，空状态与列表态都在这里。 */}
+    <section className="pl-results" data-page-guide-pl-results="true">
     {rows.length ? <>
       <div className="pl-summary" role="group" aria-label="按匹配状态筛选">
         {filters.map((item) => <button
@@ -526,6 +531,7 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
       <strong>还没有解析任何曲目</strong>
       <small>粘贴链接或列表后点「解析并匹配」，这里会逐行显示匹配结果。</small>
     </div>}
+    </section>
 
     <footer className="pl-footer">
       <div>
@@ -564,30 +570,53 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
         /> : null}
         {foldersQuery.isError ? <button onClick={() => void foldersQuery.refetch()} title="读取收藏夹失败，点击重试">重试</button> : null}
       </div> : null}
-      <button className="is-primary" disabled={!candidates.length || submitting} onClick={() => void submit()}>
-        {submitting ? "正在写入…" : `加入收藏夹 · ${summary.selected} 首（${candidates.length} 个难度${excluded > 0 ? `，另 ${excluded} 个被星级条件排除` : ""}）`}
+      <button
+        className="is-primary"
+        disabled={!candidates.length || submitting || busy}
+        title={busy ? "全部曲目匹配完成（或点左侧「停止匹配」主动截断）后才能写入收藏夹" : undefined}
+        onClick={() => void submit()}
+      >
+        {submitting ? "正在写入…" : busy ? "匹配中，完成后可写入" : `加入收藏夹 · ${summary.selected} 首（${candidates.length} 个难度${excluded > 0 ? `，另 ${excluded} 个被星级条件排除` : ""}）`}
       </button>
     </footer>
   </>;
 }
 
-export function PlaylistImportDialog({ ruleset }: { ruleset: Ruleset }) {
-  const [open, setOpen] = useState(false);
+function PlaylistImportShell({ session }: { session: PlaylistImportSession }) {
+  const { ruleset } = useMode();
+  const navigate = useNavigate();
+  // 写入成功后直接带用户去收藏夹页确认结果，闭环有出口。
+  return <div className="playlist-import-page space-y-5">
+    <PageHeader title="歌单导入" />
+    <PlaylistImportContents
+      ruleset={ruleset}
+      importer={session.importer}
+      input={session.input}
+      onInputChange={session.setInput}
+      onDone={() => navigate("/collections")}
+    />
+  </div>;
+}
+
+/** 无 Provider 时的本地会话（单元测试、独立使用）：离开页面仍是全新会话。 */
+function LocalPlaylistImportPage() {
+  const { ruleset } = useMode();
   const [input, setInput] = useState("");
-  // hook 放在这里而不是 Dialog.Content 内部，关闭面板时匹配结果与进度都不会丢失。
   const importer = usePlaylistImport(ruleset);
-  return <Dialog.Root open={open} onOpenChange={setOpen}>
-    <Dialog.Trigger asChild>
-      <button className="playlist-import-trigger"><ListMusic />歌单导入</button>
-    </Dialog.Trigger>
-    <Dialog.Portal>
-      <Dialog.Overlay className="online-dialog-overlay" />
-      <Dialog.Content className="online-dialog online-playlist-dialog">
-        <Dialog.Title>从网易云歌单导入</Dialog.Title>
-        <Dialog.Description>读取你粘贴的歌单，逐首在 osu! 检索，确认后再写入收藏夹。全程只在本地进行。</Dialog.Description>
-        <Dialog.Close className="online-dialog-close" aria-label="关闭歌单导入"><X /></Dialog.Close>
-        <PlaylistImportContents ruleset={ruleset} importer={importer} input={input} onInputChange={setInput} onDone={() => setOpen(false)} />
-      </Dialog.Content>
-    </Dialog.Portal>
-  </Dialog.Root>;
+  return <PlaylistImportShell session={{ input, setInput, importer }} />;
+}
+
+/**
+ * 歌单导入页（侧边栏普通路由）。
+ *
+ * 与其他功能页同一形态：PageHeader 标题 + 内容区随 AppShell 内容框滚动。
+ * 首次进入的页面引导由 pageTourContent.ts 的 /playlist-import 条目提供。
+ *
+ * 生产环境一定有 `PlaylistImportProvider`（挂在路由外层），
+ * 中途切页不会丢失匹配进度与已确认结果。
+ */
+export default function PlaylistImportPage() {
+  const session = usePlaylistImportSession();
+  if (session) return <PlaylistImportShell session={session} />;
+  return <LocalPlaylistImportPage />;
 }

@@ -30,6 +30,17 @@ interface PageGuideCopy {
 }
 
 const copies: Record<string, PageGuideCopy> = {
+  "/playlist-import": {
+    id: "playlist-import",
+    title: "歌单导入",
+    summary: "把网易云歌单或手打的曲目列表逐首匹配到 osu! 谱面，确认后一键写入收藏夹。",
+    modules: [
+      { title: "粘贴歌单", purpose: "识别到网易云歌单链接时自动读取整张歌单；否则按「歌名 - 歌手」逐行解析。长歌单中途被限流会暂停并保留已完成结果。", example: "粘贴 https://music.163.com/playlist?id=8671635818，或每行写一首 OOPARTS - かめりあ。", target: '[data-page-guide-pl-input="true"]' },
+      { title: "解析并匹配", purpose: "点击按钮后逐首在 osu! 检索候选，进度与请求数显示在下方；被限流或断网打断后可点「继续导入」接着搜。", example: "粘贴 50 首的歌单后点击按钮，等待状态从「搜索中」变为筛选条出现。", targetText: "解析并匹配" },
+      { title: "逐行确认与筛选", purpose: "结果按状态筛选，可逐行换选、试听、排除；用星级范围或预设 chip（如 4–6★）限定收藏的难度，「待定」可批量收下。", example: "点「未找到」检查漏网曲目，再用 4–6★ 只收中段难度。", target: '[data-page-guide-pl-results="true"]' },
+      { title: "写入收藏夹", purpose: "选择目标收藏夹（或现场新建）后直接写入，成功后自动跳转收藏夹页确认结果。", example: "保持默认收藏夹，点击「加入收藏夹」后页面跳到收藏夹列表。", targetText: "加入收藏夹" },
+    ],
+  },
   "/beatmaphub": {
     id: "beatmaphub",
     title: "BeatmapHub",

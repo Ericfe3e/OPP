@@ -1,11 +1,14 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import { ModeProvider } from "../../app/ModeContext";
 import { desktopApi } from "../../shared/lib/tauri";
 import type { OnlineBeatmapset } from "../../shared/types/osu";
-import { PlaylistImportDialog } from "./PlaylistImportDialog";
+import { PlaylistImportProvider } from "./PlaylistImportContext";
+import PlaylistImportPage from "./PlaylistImportPage";
 
 const duplicity: OnlineBeatmapset = {
   id: 1,
@@ -48,8 +51,8 @@ afterEach(() => {
   vi.unstubAllGlobals();
 });
 
-function renderDialog() {
-  // 面板现在自己读收藏夹列表并直接写入，jsdom 里没有 tauri 通道，给个桩。
+function renderPage() {
+  // 页面现在自己读收藏夹列表并直接写入，jsdom 里没有 tauri 通道，给个桩。
   vi.spyOn(desktopApi, "listCollectionSummaries").mockResolvedValue({
     folders: [{
       id: "folder-1", name: "我的收藏", creator: "", source: "stable",
@@ -61,7 +64,11 @@ function renderDialog() {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
   return render(
     <QueryClientProvider client={client}>
-      <PlaylistImportDialog ruleset="osu" />
+      <ModeProvider>
+        <MemoryRouter initialEntries={["/playlist-import"]}>
+          <PlaylistImportPage />
+        </MemoryRouter>
+      </ModeProvider>
     </QueryClientProvider>,
   );
 }
@@ -69,14 +76,21 @@ function renderDialog() {
 async function openWithPlaylist(rows: OnlineBeatmapset[]) {
   vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockResolvedValue({ beatmapsets: rows });
   const user = userEvent.setup();
-  renderDialog();
-  await user.click(screen.getByRole("button", { name: "歌单导入" }));
+  renderPage();
   await user.type(screen.getByLabelText("歌单链接或曲目列表"), "Duplicity Shade - Sennzai / HyuN");
   await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
   return user;
 }
 
-describe("PlaylistImportDialog", () => {
+describe("PlaylistImportPage", () => {
+  it("renders the standard page header so the page tour can anchor on it", () => {
+    renderPage();
+    expect(screen.getByRole("heading", { level: 1, name: "歌单导入" })).toBeTruthy();
+    expect(document.querySelector('[data-page-guide-title="true"]')).not.toBeNull();
+    expect(document.querySelector('[data-page-guide-pl-input="true"]')).not.toBeNull();
+    expect(document.querySelector('[data-page-guide-pl-results="true"]')).not.toBeNull();
+  });
+
   it("writes the confirmed difficulties straight into the chosen collection", async () => {
     const add = vi.spyOn(desktopApi, "addCollectionEntries").mockResolvedValue(undefined);
     const user = await openWithPlaylist([duplicity]);
@@ -107,15 +121,102 @@ describe("PlaylistImportDialog", () => {
     expect(add).toHaveBeenCalledWith("new-1", expect.any(Array));
   });
 
-  it("keeps the review list when the panel is closed and reopened", async () => {
-    const user = await openWithPlaylist([duplicity]);
+  it("keeps the review results when the user leaves and returns", async () => {
+    // 生产环境的状态由路由外层的 PlaylistImportProvider 持有：
+    // 中途切页不丢匹配结果，回来接着复核（E2E 实测暴露过的痛点）。
+    vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockResolvedValue({ beatmapsets: [duplicity] });
+    vi.spyOn(desktopApi, "listCollectionSummaries").mockResolvedValue({
+      folders: [{
+        id: "folder-1", name: "我的收藏", creator: "", source: "stable",
+        read_only: false, pending_write: false, entry_count: 0, missing_count: 0,
+        beatmapset_count: 0, revision: 1,
+      }],
+      sources: [],
+    });
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={client}>
+        <ModeProvider>
+          <PlaylistImportProvider>
+            <MemoryRouter initialEntries={["/playlist-import"]}>
+              <Link to="/other">离开</Link>
+              <Link to="/playlist-import">回来</Link>
+              <Routes>
+                <Route path="/playlist-import" element={<PlaylistImportPage />} />
+                <Route path="/other" element={<div>其他页面</div>} />
+              </Routes>
+            </MemoryRouter>
+          </PlaylistImportProvider>
+        </ModeProvider>
+      </QueryClientProvider>,
+    );
+    await user.type(screen.getByLabelText("歌单链接或曲目列表"), "Duplicity Shade - Sennzai / HyuN");
+    await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
     expect(await screen.findByText(/已匹配/)).toBeTruthy();
 
-    await user.click(screen.getByRole("button", { name: "关闭歌单导入" }));
-    await user.click(screen.getByRole("button", { name: "歌单导入" }));
+    await user.click(screen.getByRole("link", { name: "离开" }));
+    expect(screen.getByText("其他页面")).toBeTruthy();
 
-    // 匹配结果由外层持有，误关面板不该丢掉整轮工作。
+    await user.click(screen.getByRole("link", { name: "回来" }));
+    // 匹配结果与输入原样保留，不需要重新解析。
+    expect(screen.getByText(/已匹配/)).toBeTruthy();
+    expect(screen.getAllByText(/粘贴的曲目列表/).length).toBeGreaterThan(0);
+  });
+
+  it("keeps the write button disabled until matching finishes", async () => {
+    // 搜索进行中点「加入收藏夹」会把半成品静默写进收藏夹——按钮必须等匹配结束。
+    let resolveSearch!: (value: { beatmapsets: OnlineBeatmapset[] }) => void;
+    vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockReturnValue(
+      new Promise((resolve) => { resolveSearch = resolve; }),
+    );
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(screen.getByLabelText("歌单链接或曲目列表"), "Duplicity Shade - Sennzai / HyuN");
+    await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
+
+    const busyButton = await screen.findByRole("button", { name: "匹配中，完成后可写入" }) as HTMLButtonElement;
+    expect(busyButton.disabled).toBe(true);
+
+    resolveSearch({ beatmapsets: [duplicity] });
     expect(await screen.findByText(/已匹配/)).toBeTruthy();
+    const ready = screen.getByRole("button", { name: /加入收藏夹/ }) as HTMLButtonElement;
+    expect(ready.disabled).toBe(false);
+  });
+
+  it("navigates to the collections page after writing", async () => {
+    function LocationProbe() {
+      const location = useLocation();
+      return <span data-testid="location">{location.pathname}</span>;
+    }
+    vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockResolvedValue({ beatmapsets: [duplicity] });
+    vi.spyOn(desktopApi, "addCollectionEntries").mockResolvedValue(undefined);
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    vi.spyOn(desktopApi, "listCollectionSummaries").mockResolvedValue({
+      folders: [{
+        id: "folder-1", name: "我的收藏", creator: "", source: "stable",
+        read_only: false, pending_write: false, entry_count: 0, missing_count: 0,
+        beatmapset_count: 0, revision: 1,
+      }],
+      sources: [],
+    });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={client}>
+        <ModeProvider>
+          <MemoryRouter initialEntries={["/playlist-import"]}>
+            <span data-testid="location-holder" /><LocationProbe />
+            <PlaylistImportPage />
+          </MemoryRouter>
+        </ModeProvider>
+      </QueryClientProvider>,
+    );
+    await user.type(screen.getByLabelText("歌单链接或曲目列表"), "Duplicity Shade - Sennzai / HyuN");
+    await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
+    await screen.findByText(/已匹配/);
+    await user.click(screen.getByRole("button", { name: /加入收藏夹/ }));
+
+    await waitFor(() => expect(screen.getByTestId("location").textContent).toBe("/collections"));
   });
 
   it("filters the review list down to a single kind of result", async () => {
@@ -123,8 +224,7 @@ describe("PlaylistImportDialog", () => {
       beatmapsets: query.title === "Duplicity Shade" ? [duplicity] : [],
     }));
     const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByRole("button", { name: "歌单导入" }));
+    renderPage();
     await user.type(
       screen.getByLabelText("歌单链接或曲目列表"),
       "Duplicity Shade - Sennzai\nzzz unknown - nobody",
@@ -161,8 +261,7 @@ describe("PlaylistImportDialog", () => {
       .spyOn(desktopApi, "searchOnlineBeatmapsets")
       .mockRejectedValue(new Error("connect timeout"));
     const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByRole("button", { name: "歌单导入" }));
+    renderPage();
     await user.type(
       screen.getByLabelText("歌单链接或曲目列表"),
       ["a - one", "b - two", "c - three", "d - four", "e - five", "f - six"].join("\n"),
@@ -182,8 +281,7 @@ describe("PlaylistImportDialog", () => {
       return { beatmapsets: [duplicity] };
     });
     const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByRole("button", { name: "歌单导入" }));
+    renderPage();
     await user.type(
       screen.getByLabelText("歌单链接或曲目列表"),
       ["a - one", "b - two", "c - three", "d - four", "e - five", "f - six"].join("\n"),
@@ -208,8 +306,7 @@ describe("PlaylistImportDialog", () => {
       new Error("429 Too Many Requests"),
     );
     const user = userEvent.setup();
-    renderDialog();
-    await user.click(screen.getByRole("button", { name: "歌单导入" }));
+    renderPage();
     await user.type(
       screen.getByLabelText("歌单链接或曲目列表"),
       ["a - one", "b - two", "c - three"].join("\n"),

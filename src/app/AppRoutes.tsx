@@ -20,6 +20,7 @@ const SkinWorkshopPage = lazy(() => import("../features/skin-workshop/SkinWorksh
 const LocalMediaPage = lazy(() => import("../features/local-media/LocalMediaPage").then((module) => ({ default: module.LocalMediaPage })));
 const ReplayRenderPage = lazy(() => import("../features/local-media/ReplayRenderPage").then((module) => ({ default: module.ReplayRenderPage })));
 const SettingsPage = lazy(() => import("../features/settings/SettingsPage").then((module) => ({ default: module.SettingsPage })));
+const PlaylistImportPage = lazy(() => import("../features/online-beatmaps/PlaylistImportPage"));
 const ToolsLayout = lazy(() => import("../features/tools/ToolsLayout").then((module) => ({ default: module.ToolsLayout })));
 const ToolCategoryPages = {
   game: lazy(() => import("../features/tools/ToolCategoryPages").then((module) => ({ default: module.GameToolsPage }))),
@@ -82,6 +83,7 @@ export function AppRoutes() {
           <Route path="/online/profile" element={<Navigate replace to="/data/profile" />} />
           <Route path="/online/scores" element={<Navigate replace to="/data/scores" />} />
           <Route path="/online/beatmaps" element={<OnlineBeatmapsPage />} />
+          <Route path="/playlist-import" element={<PlaylistImportPage />} />
           <Route path="/collections" element={<CollectionsPage />} />
           <Route path="/beatmaphub" element={<BeatmapHubPage />} />
           <Route path="/community/tournaments" element={<TournamentsPage />} />

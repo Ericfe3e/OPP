@@ -1,20 +1,82 @@
-/* 歌单导入复核面板。复用 .online-dialog 的基础外观，这里只补布局与状态配色。 */
-
-.online-playlist-dialog {
-  top: 4vh;
-  left: 50%;
-  transform: translateX(-50%);
-  width: min(980px, calc(100vw - 36px));
-  max-height: 92vh;
-  display: flex;
-  flex-direction: column;
-  border-radius: 12px;
-  overflow: hidden;
+/*
+ * 歌单导入页（普通路由，渲染在 AppShell 内容框内）。
+ * 页面之前是独立对话框，现在与其他功能页同一形态：标题用 PageHeader，
+ * 内边距与滚动由内容框（theme-content-frame p-7）负责。
+ * 控件基线原先来自 .online-dialog 的全局规则，这里自带一份，避免依赖加载顺序。
+ */
+.playlist-import-page {
+  --online-line: #ebeff633;
 }
 
-.online-playlist-dialog > h2,
-.online-playlist-dialog > p {
+/* ---- 控件基线（原来由 .online-stage / .online-dialog 提供，portal 下需自带） ---- */
+
+.playlist-import-page button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 7px;
+  min-height: 34px;
+  padding: 7px 10px;
+  border: 1px solid var(--online-line);
+  border-radius: 6px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.playlist-import-page button:hover:not(:disabled) {
+  background: #b5d7ff16;
+  border-color: var(--theme-primary-light);
+}
+
+.playlist-import-page button:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.playlist-import-page :is(button, input, select, textarea):focus-visible {
+  outline: 2px solid var(--theme-primary-light);
+  outline-offset: 2px;
+}
+
+.playlist-import-page button.is-primary {
+  background: var(--theme-primary);
+  border-color: transparent;
+  color: var(--on-primary, #111820);
+  font-weight: 650;
+}
+
+.playlist-import-page svg {
+  width: 16px;
+  height: 16px;
   flex-shrink: 0;
+}
+
+.playlist-import-page select {
+  color: inherit;
+  background: var(--surface-panel, #151d2a);
+  border: 1px solid var(--online-line);
+  border-radius: 5px;
+  padding: 6px;
+  min-width: 0;
+  font: inherit;
+  font-size: 11px;
+}
+
+.playlist-import-page option {
+  color: #e6ecf4;
+  background: #17202d;
+}
+
+:root[data-theme-mode="light"] .playlist-import-page {
+  --online-line: #202a4040;
+}
+
+:root[data-theme-mode="light"] .playlist-import-page option {
+  color: var(--text, #17202d);
+  background: var(--surface-panel, #ffffff);
 }
 
 /* ---------------------------------------------------------------- 输入区 */
@@ -406,8 +468,12 @@
 
 /* ---------------------------------------------------------------- 列表 */
 
+/*
+ * 页面形态下没有固定高度的面板容器，flex:1 不再生效；
+ * 用 max-height 让长列表在自身内部滚动，页面不会被几百行拉到无限长。
+ */
 .pl-rows {
-  flex: 1;
+  max-height: min(60vh, 720px);
   min-height: 0;
   overflow-y: auto;
   overscroll-behavior: contain;

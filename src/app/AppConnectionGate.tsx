@@ -7,6 +7,7 @@ import { AuthSetup } from "../features/auth/AuthSetup";
 import { useAuthStatus } from "../features/auth/api";
 import { ErrorPanel } from "../shared/components/ErrorPanel";
 import { TournamentPoolHost } from "../features/tournament-pools/TournamentPoolHost";
+import { PlaylistImportProvider } from "../features/online-beatmaps/PlaylistImportContext";
 import { useLocalArtworkSample } from "../features/local-analysis/api";
 import { desktopApi, isTauri } from "../shared/lib/tauri";
 import { beatmapHubAuthKey } from "../features/beatmaphub/api";
@@ -17,7 +18,10 @@ function ConnectedApplication() {
   return (
     <ModeProvider>
       <CareerBootstrap />
-      <AppRoutes />
+      {/* 歌单导入的匹配状态要活过页面切换，Provider 必须挂在路由外层。 */}
+      <PlaylistImportProvider>
+        <AppRoutes />
+      </PlaylistImportProvider>
       <TournamentPoolHost />
     </ModeProvider>
   );
