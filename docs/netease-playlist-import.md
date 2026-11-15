@@ -401,26 +401,26 @@ score = 1.0 × 0.75 + 0 × 0.25 = 0.75
 
 ### 写回游戏：stable 与 lazer 是两条完全不同的路
 
-OPP 的收藏夹是自己的副本，改动先落 OPP 库（`pending_write: true`），用户显式写回后才进游戏。
+> **2026-11-15 起，stable 一侧完全采用上游实现**（v0.6.1 的
+> `install_collection_downloads` + `StableWriteBackWatcher`），本节只保留 lazer 侧的说明。
+> stable 侧的能力边界与已知缺陷见 `docs/collection-db-loss-incident.md`。
 
 | | stable | lazer |
 | --- | --- | --- |
-| 存储 | `collection.db`（文本格式） | `client.realm`（Realm 数据库） |
-| 读写 | OPP 自己实现 | 只能读（`realm-db-reader`） |
+| 存储 | `collection.db` | `client.realm`（Realm 数据库） |
+| 读写 | 上游实现：解压 `.osz` 进 `Songs/`，游戏退出后自动写回 | 只能读（`realm-db-reader`），外部不能写 |
 
-**lazer 不需要 shim 也能导入。** lazer 不开放收藏夹数据库的读写，外部只有「setup wizard →
-从之前的 osu! 安装导入」这一条通道。它接受**任何**形似 stable 安装的目录：
+**lazer 不开放收藏夹数据库的写入。** 外部把收藏送进去只有一条通道：setup wizard →
+「从之前的 osu! 安装导入」。它接受任何形似 stable 安装的目录，只要满足：
 
 - 目录里要有 `collection.db`
 - 还要有一个**空的** `osu!.import.cfg`——这个空文件才是让目录通过检查的凭证
 - 按集合名精确匹配合并：同名补 hash、新名字建集合、**不删除任何东西**（所以重复导入安全）
 - 用压缩包传时两个文件必须在根目录；文件夹名不能带点（lazer 会忽略）
 
-所以收藏夹页加了「导出给 lazer」：选一个目录 → 写入 `collection.db` + 空 `osu!.import.cfg`。
-用户把这个文件夹拖到 lazer 窗口即可，不需要 CollectionManager shim，也不要求装过 stable。
-
-> `write_lazer_collections` 那条路（走 CollectionManager shim）仍然存在，但需要外部程序，
-> 且它的返回值里 `written_folders` 被硬编码成 1。当前可用的是导出目录。
+收藏夹页的「导出给 lazer」按这条通道实现：选收藏夹 → 选目录 → 写入 `collection.db` +
+空 `osu!.import.cfg`，再引导用户打开设置向导。旧的 `write_lazer_collections`（走
+CollectionManager shim）在上游 v0.6.1 已随该依赖一起删除，不再存在。
 
 ### 请求频率估算与中断恢复
 **额度口径**：osu! API v2 的限流约为 **1200 次/分钟**（20 次/秒）。
