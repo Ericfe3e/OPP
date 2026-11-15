@@ -14,7 +14,6 @@ use super::{
     share::{SharePayload, decode_share, encode_share},
     stable::{
         StableCollection, StableDb, encode_stable_db, parse_stable_db, stable_collection_entry,
-        write_lazer_import_dir,
     },
 };
 
@@ -568,26 +567,24 @@ fn lazer_export_writes_importable_directory() {
     let directory = tempfile::tempdir().unwrap();
     let service = CollectionService::new(directory.path()).unwrap();
     let folder = service.create("Lazer 导出", "user").unwrap();
+    service.enable_stable_sync(&folder.id).unwrap();
     let target = directory.path().join("lazer-import");
     fs::create_dir_all(&target).unwrap();
 
-    let result = write_lazer_import_dir(&service.value.lock().unwrap(), &target).unwrap();
-    assert_eq!(result.written_folders, 1);
-    assert_eq!(
-        result.backup_path.as_deref(),
-        Some(target.to_string_lossy().as_ref())
-    );
+    let db = stable::stable_db_for_write(&service.value.lock().unwrap()).0;
+    assert_eq!(db.folders.len(), 1);
+    stable::write_lazer_import_files(&db, &target).unwrap();
 
-    let marker = target.join("osu!.import.cfg");
-    assert!(
-        marker.is_file(),
-        "缺少 osu!.import.cfg 时 lazer 不会接受该目录"
-    );
-    assert_eq!(
-        fs::metadata(&marker).unwrap().len(),
-        0,
-        "凭证文件必须是空的"
-    );
+    // 两个 cfg 名字都被社区实现用过，缺任一都可能过不了 lazer 的目录检查。
+    for name in ["osu!.import.cfg", "osu!.user.cfg"] {
+        let marker = target.join(name);
+        assert!(marker.is_file(), "缺少 {name} 时 lazer 不会接受该目录");
+        assert_eq!(
+            fs::metadata(&marker).unwrap().len(),
+            0,
+            "{name} 必须是空文件"
+        );
+    }
 
     let parsed = parse_stable_db(&fs::read(target.join("collection.db")).unwrap()).unwrap();
     assert_eq!(parsed.folders.len(), 1);
@@ -603,4 +600,43 @@ fn lazer_export_rejects_blank_directory() {
         stable::resolve_lazer_export_dir(" D:\\osu\\export ").unwrap(),
         std::path::PathBuf::from("D:\\osu\\export")
     );
+}
+
+/// 导出 lazer 时只写入所选收藏夹：未选中的不出现，校验和也只来自选中项。
+#[test]
+fn lazer_export_keeps_only_selected_folders() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = CollectionService::new(directory.path()).unwrap();
+    let kept = service.create("保留", "user").unwrap();
+    let dropped = service.create("丢弃", "user").unwrap();
+    service.enable_stable_sync(&kept.id).unwrap();
+    service.enable_stable_sync(&dropped.id).unwrap();
+
+    let (db, skipped_entries, checksums) = stable::selected_stable_db(
+        &service.value.lock().unwrap(),
+        std::slice::from_ref(&kept.id),
+    );
+    assert_eq!(db.folders.len(), 1);
+    assert_eq!(db.folders[0].name, "保留");
+    assert_eq!(skipped_entries, 0);
+    assert!(checksums.is_empty());
+}
+
+/// 导出目录的 Songs 复制要保留相对结构：.osu 与音频必须同目录，lazer 才能直接游玩。
+#[test]
+fn copy_directory_preserves_nested_files() {
+    let source = tempfile::tempdir().unwrap();
+    fs::create_dir_all(source.path().join("sub")).unwrap();
+    fs::write(source.path().join("chart.osu"), b"osu file format v14\n").unwrap();
+    fs::write(source.path().join("sub/audio.mp3"), b"id3").unwrap();
+
+    let target_root = tempfile::tempdir().unwrap();
+    let target = target_root.path().join("Songs/123 Artist - Title");
+    stable::copy_directory(source.path(), &target).unwrap();
+
+    assert_eq!(
+        fs::read(target.join("chart.osu")).unwrap(),
+        b"osu file format v14\n"
+    );
+    assert_eq!(fs::read(target.join("sub/audio.mp3")).unwrap(), b"id3");
 }

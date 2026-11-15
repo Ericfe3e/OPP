@@ -29,7 +29,7 @@ pub(crate) use crate::{
         collections::{
             add_collection_entries, begin_collection_task, cancel_collection_task,
             create_collection, create_collection_backup, delete_collection,
-            enable_collection_stable_sync, export_collection_share, export_lazer_collections,
+            enable_collection_stable_sync, export_collection_share, export_lazer_bundle,
             get_collection_artwork, get_collection_backup_status, get_collection_download_items,
             get_collection_entry_scores, get_collection_record, get_collection_sync_status,
             import_collection_archive, import_collection_share, install_collection_downloads,
@@ -236,7 +236,7 @@ macro_rules! handler {
             write_stable_collections,
             get_collection_backup_status,
             create_collection_backup,
-            export_lazer_collections,
+            export_lazer_bundle,
             restore_collection_backup,
             export_collection_share,
             preview_collection_share,

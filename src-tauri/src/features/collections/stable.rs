@@ -5,7 +5,7 @@
 //! 同步以 SHA-256 指纹识别外部修改，写回走“临时文件 + 备份 + 失败回滚”流程。
 
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeSet, HashMap, HashSet},
     fs,
     path::{Path, PathBuf},
 };
@@ -17,7 +17,7 @@ use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
 use super::lazer;
-use super::{CollectionBackupStatus, CollectionWriteResult};
+use super::{CollectionBackupStatus, CollectionWriteResult, LazerExportResult};
 use super::{
     CollectionCandidate, CollectionEntry, CollectionFolder, CollectionSnapshot, CollectionSource,
     CollectionSourceStatus, CollectionSyncStatus, service::CollectionService,
@@ -741,23 +741,15 @@ pub fn write_stable_collections(
     })
 }
 
-/// 把内部收藏夹写成 lazer 能通过 setup wizard 导入的两个文件。
+/// 写出 lazer 设置导向需要的三个文件：`collection.db` 与两个空 cfg。
 ///
-/// lazer 只检查目录里有没有 `collection.db`，以及有没有一个 `osu!.import.cfg`；
-/// 后者必须是文件（内容无所谓），所以写空文件当凭证。
-pub(super) fn write_lazer_import_dir(
-    file: &super::service::CollectionFile,
-    target: &Path,
-) -> CommandResult<CollectionWriteResult> {
-    let (db, skipped_entries) = stable_db_for_write(file);
-    let bytes = encode_stable_db(&db)?;
-    fs::write(target.join("collection.db"), bytes)?;
+/// lazer 用「目录里有没有配置文件」判断这是不是一个 osu! 安装目录；社区实现
+/// 分别用过 `osu!.import.cfg` 与 `osu!.user.cfg`，两个都写，覆盖两种检查。
+pub(super) fn write_lazer_import_files(db: &StableDb, target: &Path) -> CommandResult<()> {
+    fs::write(target.join("collection.db"), encode_stable_db(db)?)?;
     fs::write(target.join("osu!.import.cfg"), b"")?;
-    Ok(CollectionWriteResult {
-        written_folders: db.folders.len(),
-        skipped_entries,
-        backup_path: Some(target.display().to_string()),
-    })
+    fs::write(target.join("osu!.user.cfg"), b"")?;
+    Ok(())
 }
 
 /// 校验并归一化导出目录：命令层唯一的前置条件，空值直接拒绝。
@@ -769,25 +761,104 @@ pub(super) fn resolve_lazer_export_dir(directory: &str) -> CommandResult<PathBuf
     Ok(PathBuf::from(trimmed))
 }
 
-/// Tauri 命令：把 OPP 管理的收藏夹导出成一个可以直接交给 osu!lazer 导入的目录。
+/// 只保留 `folder_ids` 指定的收藏夹，构造待导出的 `StableDb` 并取出全部校验和。
+pub(super) fn selected_stable_db(
+    file: &super::service::CollectionFile,
+    folder_ids: &[String],
+) -> (StableDb, usize, BTreeSet<String>) {
+    let wanted = folder_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<HashSet<_>>();
+    let mut subset = file.clone();
+    subset
+        .folders
+        .retain(|folder| wanted.contains(folder.id.as_str()));
+    let (db, skipped_entries) = stable_db_for_write(&subset);
+    let checksums = db
+        .folders
+        .iter()
+        .flat_map(|collection| collection.checksums.iter().cloned())
+        .collect::<BTreeSet<_>>();
+    (db, skipped_entries, checksums)
+}
+
+/// 递归复制目录内容到目标位置；同名文件直接覆盖。
+pub(super) fn copy_directory(source: &Path, target: &Path) -> CommandResult<()> {
+    fs::create_dir_all(target)?;
+    for entry in fs::read_dir(source)? {
+        let entry = entry?;
+        let destination = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_directory(&entry.path(), &destination)?;
+        } else {
+            fs::copy(entry.path(), &destination)?;
+        }
+    }
+    Ok(())
+}
+
+/// Tauri 命令：把所选收藏夹连同谱面一起导出成 lazer 设置向导可导入的目录。
 ///
-/// lazer 的收藏存在自己的数据库里，不提供任何读写接口，也不能导出。外部把收藏夹送进去
-/// 的唯一通道是 setup wizard 的「从之前的 osu! 安装导入」——它接受**任何**形似 stable
-/// 安装的目录：只要里面有 `collection.db`，并且有一个 `osu!.import.cfg`。
+/// 目录结构对齐一个 stable 安装：`collection.db` + 空的 `osu!.import.cfg` /
+/// `osu!.user.cfg` + `Songs/<谱面集目录>/`。lazer 的「从之前的 osu! 安装导入」
+/// 会先导入 `Songs` 里的谱面、再按名称合并 `collection.db`，所以用户只需走一次
+/// 设置向导，不需要为谱面单独操作。
 ///
-/// 所以这里不碰 Realm、不需要外部程序，也不要求机器上装过 stable：只写这两个文件，
-/// 用户把目录拖到 lazer 窗口即可。lazer 按集合名精确匹配合并，同名补充谱面、
-/// 新名字建集合、不删除任何东西，因此重复导出是安全的。
-#[tauri::command(async)]
-pub fn export_lazer_collections(
+/// 谱面来源是 OPP 本地索引里按 MD5 命中的文件：复制其所在谱面集目录（含音频、
+/// 背景与视频），保证 lazer 导入后能直接游玩。索引里查不到的不复制，计入
+/// `missing_maps` 由界面提示。
+#[tauri::command]
+pub async fn export_lazer_bundle(
     directory: String,
-    state: State<'_, AppState>,
-) -> CommandResult<CollectionWriteResult> {
-    let target = resolve_lazer_export_dir(&directory)?;
-    fs::create_dir_all(&target)?;
-    state
-        .collections
-        .update(|file| write_lazer_import_dir(file, &target))
+    folder_ids: Vec<String>,
+    app: AppHandle,
+) -> CommandResult<LazerExportResult> {
+    crate::infrastructure::tasks::blocking_io("export_lazer_bundle", move || {
+        let target = resolve_lazer_export_dir(&directory)?;
+        fs::create_dir_all(&target)?;
+        let state = app.state::<AppState>();
+        let (db, skipped_entries, checksums) = {
+            let file = state
+                .collections
+                .value
+                .lock()
+                .map_err(|_| CommandError::new("COLLECTION_STATE_ERROR", "收藏夹状态不可用"))?;
+            selected_stable_db(&file, &folder_ids)
+        };
+        write_lazer_import_files(&db, &target)?;
+
+        let paths = state
+            .local_analysis
+            .beatmap_paths_by_md5(LocalClient::Stable, &checksums)?;
+        let missing_maps = checksums.len().saturating_sub(paths.len());
+        // 同一谱面集的所有难度共用一个目录，按父目录去重后整目录复制。
+        let mut sets = BTreeSet::<PathBuf>::new();
+        for path in paths.values() {
+            if let Some(parent) = Path::new(path).parent() {
+                sets.insert(parent.to_path_buf());
+            }
+        }
+        let songs_root = target.join("Songs");
+        let mut copied_sets = 0usize;
+        for source in &sets {
+            let Some(name) = source.file_name() else {
+                continue;
+            };
+            let destination = songs_root.join(name);
+            if destination.exists() || copy_directory(source, &destination).is_ok() {
+                copied_sets += 1;
+            }
+        }
+        Ok(LazerExportResult {
+            written_folders: db.folders.len(),
+            skipped_entries,
+            copied_sets,
+            missing_maps,
+            directory: target.display().to_string(),
+        })
+    })
+    .await?
 }
 
 /// Tauri 命令：让指定收藏夹开始参与 `collection.db` 写回。

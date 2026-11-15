@@ -87,21 +87,33 @@
 | --- | --- |
 | `npx tsc --noEmit` | ✅ 无错误 |
 | `pnpm lint`（`--max-warnings 0`，含 React Compiler 规则） | ✅ |
-| `pnpm test` | ✅ 93 个文件 / **466 项**通过 |
+| `pnpm test` | ✅ 93 个文件 / **468 项**通过 |
 | `cargo fmt --check` | ✅ |
 | `cargo clippy --all-targets -- -D warnings` | ✅（修掉 `irc.rs` 一处后） |
-| `cargo test --all-targets` | ✅ **370 项**通过，15 ignored |
+| `cargo test --all-targets` | ✅ **372 项**通过，15 ignored |
 | `pnpm build` | ✅ 37.0s |
 
 功能面确认：`/playlist-import` 路由、侧边栏「歌单导入」入口、页面引导条目均在位；页面调用的 5 个后端命令（`fetch_netease_playlist`、`create_collection`、`add_collection_entries`、`search_online_beatmapsets`、`open_external`）在 v0.6.1 全部存在。
 
 ### 顺带补回的能力：导出给 lazer
 
-上游没有任何「送收藏夹进 lazer」的通道（lazer 只能读 `client.realm`，不能写）。本次在 v0.6.1 的新工具栏上加回一个「导出给 lazer」按钮：
+上游没有任何「送收藏夹进 lazer」的通道（lazer 只能读 `client.realm`，不能写）。本次在 v0.6.1 的新工具栏上加回「导出给 lazer」，流程为：
 
-- 后端 `export_lazer_collections(directory)`：写 `collection.db` + 空的 `osu!.import.cfg`，用户把这个文件夹拖进 lazer 窗口即完成导入；按集合名匹配合并，重复导出安全。
-- 校验逻辑拆成纯函数 `resolve_lazer_export_dir`，配 2 项测试：导出目录必须同时含可解析的 `collection.db` 与**空的** `osu!.import.cfg`；空白目录参数报 `INVALID_DIRECTORY`。
-- 旧实现里的 `write_lazer_collections`（走 CollectionManager shim）**没有**移植——上游已删除该依赖，那条路不可能工作。
+**选收藏夹 → 选目录 → 自动复制谱面 → 引导打开设置向导**
+
+- 后端 `export_lazer_bundle(directory, folder_ids)`：只导出所选收藏夹，目录结构对齐一个 stable 安装：
+  ```
+  <导出目录>/
+  ├── collection.db          # 所选收藏夹
+  ├── osu!.import.cfg        # 空文件
+  ├── osu!.user.cfg          # 空文件
+  └── Songs/<setID artist - title>/   # 谱面（.osu + 音频 + 背景）
+  ```
+- 谱面来源：`local_analysis` 按 MD5 命中的物理路径（新增 `beatmap_paths_by_md5`），取其所在谱面集目录整目录复制；索引里查不到的计入 `missing_maps` 由界面提示。
+- 两个空 cfg 都写：社区实现分别用 `osu!.import.cfg` 与 `osu!.user.cfg` 通过 lazer 的目录检查，覆盖两种。
+- lazer 的设置向导会**先导入 `Songs/` 里的谱面、再按名称合并 `collection.db`**，因此用户只需一次向导，不需要为谱面单独操作。
+- 旧的 `export_lazer_collections`（只写收藏夹、不选收藏夹、不带谱面）已删除；`write_lazer_collections`（走 CollectionManager shim）随上游依赖一起不存在。
+- 测试 4 项：只导出所选收藏夹、目录内 cfg 契约（两个都必须存在且为空）、空目录参数报 `INVALID_DIRECTORY`、`Songs` 复制保留相对结构。
 
 ---
 

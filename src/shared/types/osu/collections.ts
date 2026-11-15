@@ -246,6 +246,17 @@ export interface CollectionWriteResult {
   backup_path: string | null;
 }
 
+/** 导出给 lazer 的结果：收藏夹写入数与谱面复制情况分开统计。 */
+export interface LazerExportResult {
+  written_folders: number;
+  skipped_entries: number;
+  /** 成功复制进 Songs 的谱面集数量。 */
+  copied_sets: number;
+  /** 本地找不到文件、因此没有随行的谱面数量（按难度计）。 */
+  missing_maps: number;
+  directory: string;
+}
+
 export interface CollectionFolderSummary {
   id: string; name: string; creator: string; source: CollectionSource;
   read_only: boolean; pending_write: boolean; stable_sync?: boolean; entry_count: number; missing_count: number; beatmapset_count: number; revision: number;

@@ -1,4 +1,4 @@
-import type { CollectionArtwork, CollectionBackupStatus, CollectionBrowsePage, CollectionBrowseQuery, CollectionCandidate, CollectionDownloadItem, CollectionEntryPage, CollectionFolder, CollectionInstallResult, CollectionPersonalRecord, CollectionSharePreview, CollectionSnapshot, CollectionSummaries, CollectionSyncStatus, CollectionTaskProgress, CollectionWriteResult, LocalScoreRecord, LocalScoreStatus, OsuClient } from "../../types/osu";
+import type { CollectionArtwork, CollectionBackupStatus, CollectionBrowsePage, CollectionBrowseQuery, CollectionCandidate, CollectionDownloadItem, CollectionEntryPage, CollectionFolder, CollectionInstallResult, CollectionPersonalRecord, CollectionSharePreview, CollectionSnapshot, CollectionSummaries, CollectionSyncStatus, CollectionTaskProgress, CollectionWriteResult, LazerExportResult, LocalScoreRecord, LocalScoreStatus, OsuClient } from "../../types/osu";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { call, isTauri } from "./invoke";
 
@@ -44,8 +44,8 @@ export const collectionsApi = {
 
   writeStableCollections: () => call<CollectionWriteResult>("write_stable_collections"),
 
-  exportLazerCollections: (directory: string) =>
-    call<CollectionWriteResult>("export_lazer_collections", { directory }),
+  exportLazerBundle: (directory: string, folderIds: string[]) =>
+    call<LazerExportResult>("export_lazer_bundle", { directory, folderIds }),
 
   getCollectionBackupStatus: (client: OsuClient) => call<CollectionBackupStatus>("get_collection_backup_status", { client }),
 

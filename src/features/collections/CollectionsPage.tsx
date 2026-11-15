@@ -17,6 +17,7 @@ import { NotificationCard } from "../../shared/components/notifications";
 import { AppDialog } from "../../shared/components/AppDialog";
 import { APP_TIME_ZONE } from "../../shared/lib/format";
 import { CollectionExplorer } from "./CollectionExplorer";
+import { LazerExportDialog } from "./LazerExportDialog";
 import { desktopApi } from "../../shared/lib/tauri";
 import type {
   CollectionSharePreview,
@@ -97,6 +98,7 @@ export function CollectionsPage() {
   const [preview, setPreview] = useState<CollectionSharePreview | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [lazerExportOpen, setLazerExportOpen] = useState(false);
   const refresh = async (client: "stable" | "lazer") => {
     setBusy(true);
     setNotice(null);
@@ -381,13 +383,17 @@ export function CollectionsPage() {
       setBusy(false);
     }
   };
-  const exportToLazer = async () => {
+  const exportToLazer = async (folderIds: string[]) => {
+    setLazerExportOpen(false);
     const directory = await open({ directory: true, multiple: false });
     if (typeof directory !== "string") return;
     setBusy(true);
     try {
-      const result = await desktopApi.exportLazerCollections(directory);
-      setNotice(`已导出 ${result.written_folders} 个收藏夹到该目录，把这个文件夹拖进 osu!lazer 窗口即可导入。`);
+      const result = await desktopApi.exportLazerBundle(directory, folderIds);
+      const missing = result.missing_maps > 0
+        ? `；另有 ${result.missing_maps} 个难度本地没有文件，未随行（可在收藏夹页补齐后重新导出）`
+        : "";
+      setNotice(`已导出 ${result.written_folders} 个收藏夹、${result.copied_sets} 个谱面集到 ${result.directory}${missing}。打开 osu!lazer → 设置 → 常规 → 运行设置向导，下一步到「导入」并选择该文件夹，谱面会先导入，收藏夹随后合并。`);
     } catch (caught) {
       setNotice((caught as CommandError).message ?? String(caught));
     } finally { setBusy(false); }
@@ -402,7 +408,7 @@ export function CollectionsPage() {
       <Button onClick={() => setManageOpen(true)} size="sm"><FolderPlus className="size-4" />新建 / 导入</Button>
       <Button disabled={busy} onClick={() => void refresh("stable")} size="sm" variant="secondary"><RefreshCw className="size-3.5" />读取 Stable</Button>
       <Button disabled={busy} onClick={() => void refresh("lazer")} size="sm" variant="secondary"><RefreshCw className="size-3.5" />读取 lazer</Button>
-      <Button disabled={busy} onClick={() => void exportToLazer()} size="sm" variant="secondary"><Share2 className="size-3.5" />导出给 lazer</Button>
+      <Button disabled={busy} onClick={() => setLazerExportOpen(true)} size="sm" variant="secondary"><Share2 className="size-3.5" />导出给 lazer</Button>
       <Button loading={busy} onClick={() => void writeWithAutoDownload()} size="sm"><Save className="size-3.5" />补齐并写回 Stable</Button>
     </>} />
     {notice ? <NotificationCard className="fixed bottom-5 left-1/2 z-[100] -translate-x-1/2" description={notice} onClose={() => setNotice(null)} title="收藏夹提示" tone="info" /> : null}
@@ -414,6 +420,14 @@ export function CollectionsPage() {
       <div className="collection-modal-actions"><Dialog.Close>完成</Dialog.Close></div>
     </Dialog.Content></Dialog.Portal></Dialog.Root>
     <ImportPreviewDialog busy={busy} onCancel={() => setPreview(null)} onConfirm={() => void confirmImport()} preview={preview} />
+    {lazerExportOpen ? (
+      <LazerExportDialog
+        busy={busy}
+        folders={collections.data?.folders ?? []}
+        onCancel={() => setLazerExportOpen(false)}
+        onConfirm={(folderIds) => void exportToLazer(folderIds)}
+      />
+    ) : null}
     <AppDialog closeDisabled={busy} description="收藏夹修改已保存在 OPP。离开前是否写回 osu!stable？" footer={<><Button disabled={busy} onClick={stay} variant="ghost">留在此页</Button><Button disabled={busy} onClick={discardAndLeave} variant="secondary">暂不写回</Button><Button loading={busy} onClick={() => void saveAndLeave()}><Save className="size-4" />写回并离开</Button></>} onOpenChange={(open) => { if (!open && !busy) stay(); }} open={leavePrompt} size="sm" title="收藏夹尚未写回游戏"><p className="text-sm leading-6 text-slate-300">选择暂不写回只会离开当前页面，不会丢失 OPP 中的修改。</p></AppDialog>
   </>;
 }

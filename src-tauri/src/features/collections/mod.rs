@@ -28,7 +28,7 @@ pub use service::CollectionService;
 pub use share::{export_collection_share, import_collection_share, preview_collection_share};
 pub use stable::{
     add_collection_entries, create_collection, create_collection_backup, delete_collection,
-    enable_collection_stable_sync, export_lazer_collections, get_collection_backup_status,
+    enable_collection_stable_sync, export_lazer_bundle, get_collection_backup_status,
     get_collection_sync_status, list_collections, refresh_collections, remove_collection_entry,
     rename_collection, restore_collection_backup, write_stable_collections,
 };
