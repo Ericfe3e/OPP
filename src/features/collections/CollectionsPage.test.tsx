@@ -25,3 +25,15 @@ it("reads the explicitly selected lazer source and exposes source errors", async
   expect(screen.getByRole("button", { name: "补齐并写回 Stable" })).toBeInTheDocument();
   client.clear();
 });
+
+it("opens the lazer export picker from the toolbar", async () => {
+  const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+  render(<QueryClientProvider client={client}><MemoryRouter><CollectionsPage /></MemoryRouter></QueryClientProvider>);
+  await screen.findByText("还没有收藏夹");
+
+  await userEvent.click(screen.getByRole("button", { name: "导出给 lazer" }));
+
+  // 点击后必须出现选择收藏夹的对话框；标题来自 LazerExportDialog 的 Dialog.Title。
+  expect(await screen.findByText("选择要导出到 lazer 的收藏夹")).toBeInTheDocument();
+  client.clear();
+});
