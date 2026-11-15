@@ -14,6 +14,7 @@ use super::{
     share::{SharePayload, decode_share, encode_share},
     stable::{
         StableCollection, StableDb, encode_stable_db, parse_stable_db, stable_collection_entry,
+        write_lazer_import_dir,
     },
 };
 
@@ -558,4 +559,48 @@ fn collection_names_must_be_unique_for_stable_sync() {
         mirror.read_only = true;
     }
     service.create("Lazer twin", "user").unwrap();
+}
+
+/// 导出给 lazer：目录里必须同时有可解析的 collection.db 与空的 osu!.import.cfg，
+/// 后者是 lazer setup wizard 的检查凭证（缺失或非文件都会被拒）。
+#[test]
+fn lazer_export_writes_importable_directory() {
+    let directory = tempfile::tempdir().unwrap();
+    let service = CollectionService::new(directory.path()).unwrap();
+    let folder = service.create("Lazer 导出", "user").unwrap();
+    let target = directory.path().join("lazer-import");
+    fs::create_dir_all(&target).unwrap();
+
+    let result = write_lazer_import_dir(&service.value.lock().unwrap(), &target).unwrap();
+    assert_eq!(result.written_folders, 1);
+    assert_eq!(
+        result.backup_path.as_deref(),
+        Some(target.to_string_lossy().as_ref())
+    );
+
+    let marker = target.join("osu!.import.cfg");
+    assert!(
+        marker.is_file(),
+        "缺少 osu!.import.cfg 时 lazer 不会接受该目录"
+    );
+    assert_eq!(
+        fs::metadata(&marker).unwrap().len(),
+        0,
+        "凭证文件必须是空的"
+    );
+
+    let parsed = parse_stable_db(&fs::read(target.join("collection.db")).unwrap()).unwrap();
+    assert_eq!(parsed.folders.len(), 1);
+    assert_eq!(parsed.folders[0].name, folder.name);
+}
+
+/// 命令层的空目录前置校验：空白参数必须报 `INVALID_DIRECTORY`，有效路径去掉首尾空格。
+#[test]
+fn lazer_export_rejects_blank_directory() {
+    let error = stable::resolve_lazer_export_dir("   ").unwrap_err();
+    assert_eq!(error.code, "INVALID_DIRECTORY");
+    assert_eq!(
+        stable::resolve_lazer_export_dir(" D:\\osu\\export ").unwrap(),
+        std::path::PathBuf::from("D:\\osu\\export")
+    );
 }

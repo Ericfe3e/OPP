@@ -62,7 +62,7 @@
 | `7907ed7` 部分失败不清空进度 | 下载链路重做 | 丢弃 | 原进度模型已换 |
 | `e92761a` 补齐前选下载源/位置/客户端 | 上游重做下载链路 | 丢弃 | 依赖我方独有对话框 |
 | `9ec62fe` lazer 导出带谱面 + 批量入口选收藏夹 | 上游无 | **未移植** | 依赖我方 `CollectionPickerDialog` 等独有组件 |
-| `6a65eee` `e8e5f4b` 导出给 lazer | 上游无 | **未移植** | 独有能力，需在新 UI 重新对接 |
+| `6a65eee` `e8e5f4b` 导出给 lazer | 上游无 | **已按导出目录路线重做** | 去掉 `write_lazer_collections`（依赖已删的 shim），保留 `export_lazer_collections` |
 
 ### 迁移进新分支的 6 个提交
 
@@ -90,10 +90,18 @@
 | `pnpm test` | ✅ 93 个文件 / **466 项**通过 |
 | `cargo fmt --check` | ✅ |
 | `cargo clippy --all-targets -- -D warnings` | ✅（修掉 `irc.rs` 一处后） |
-| `cargo test --all-targets` | ✅ **368 项**通过，15 ignored |
-| `pnpm build` | ✅ 36.6s |
+| `cargo test --all-targets` | ✅ **370 项**通过，15 ignored |
+| `pnpm build` | ✅ 37.0s |
 
 功能面确认：`/playlist-import` 路由、侧边栏「歌单导入」入口、页面引导条目均在位；页面调用的 5 个后端命令（`fetch_netease_playlist`、`create_collection`、`add_collection_entries`、`search_online_beatmapsets`、`open_external`）在 v0.6.1 全部存在。
+
+### 顺带补回的能力：导出给 lazer
+
+上游没有任何「送收藏夹进 lazer」的通道（lazer 只能读 `client.realm`，不能写）。本次在 v0.6.1 的新工具栏上加回一个「导出给 lazer」按钮：
+
+- 后端 `export_lazer_collections(directory)`：写 `collection.db` + 空的 `osu!.import.cfg`，用户把这个文件夹拖进 lazer 窗口即完成导入；按集合名匹配合并，重复导出安全。
+- 校验逻辑拆成纯函数 `resolve_lazer_export_dir`，配 2 项测试：导出目录必须同时含可解析的 `collection.db` 与**空的** `osu!.import.cfg`；空白目录参数报 `INVALID_DIRECTORY`。
+- 旧实现里的 `write_lazer_collections`（走 CollectionManager shim）**没有**移植——上游已删除该依赖，那条路不可能工作。
 
 ---
 
@@ -112,8 +120,8 @@
 
 ## 六、遗留事项
 
-1. **导出给 lazer**（`export_lazer_collections` + 工具栏入口）未移植。这是上游完全没有的能力（lazer 用户无任何导入路径），代码仍在 `backup/playlist-import-pre-v061`，可在新 UI 的工具栏重新挂一个按钮，后端函数可直接复用（只依赖 `stable_db_for_write` + `encode_stable_db`，两者 v0.6.1 都有）。
-2. **收藏夹下载/补齐四件套**（`CollectionDownloadDialog`、`CollectionPickerDialog`、`downloadOptions`、`CollectionDownloadProgressPanel`）未移植，与上游新下载链路重叠，需重新评估是否还需要。
-3. E2E 报告中的 **P3（歌单名重复显示）、P4（待定行「不收录」占位文案）** 仍未修。
-4. **P5：限流「继续导入」分支**仍未在真机触发验证（需超大歌单或低速率环境）。
+1. **收藏夹下载/补齐四件套**（`CollectionDownloadDialog`、`CollectionPickerDialog`、`downloadOptions`、`CollectionDownloadProgressPanel`）未移植，与上游新下载链路重叠，需重新评估是否还需要。
+2. E2E 报告中的 **P3（歌单名重复显示）、P4（待定行「不收录」占位文案）** 仍未修。
+3. **P5：限流「继续导入」分支**仍未在真机触发验证（需超大歌单或低速率环境）。
+4. 「导出给 lazer」只回补了目录导出，**没有**带谱面（旧 `9ec62fe` 会把缺失谱面一起解压进导出目录）。当前假设用户曲库已与收藏夹匹配；如需带谱面，要在导出前跑一遍补齐流程。
 5. 旧分支 `feat/netease-playlist-import` 与 `backup/playlist-import-pre-v061` 均保留，未删除。

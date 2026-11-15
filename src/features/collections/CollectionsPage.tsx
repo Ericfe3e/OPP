@@ -9,6 +9,7 @@ import {
   FolderPlus,
   RefreshCw,
   Save,
+  Share2,
   X,
 } from "lucide-react";
 import { Button } from "../../shared/components/ui";
@@ -380,6 +381,17 @@ export function CollectionsPage() {
       setBusy(false);
     }
   };
+  const exportToLazer = async () => {
+    const directory = await open({ directory: true, multiple: false });
+    if (typeof directory !== "string") return;
+    setBusy(true);
+    try {
+      const result = await desktopApi.exportLazerCollections(directory);
+      setNotice(`已导出 ${result.written_folders} 个收藏夹到该目录，把这个文件夹拖进 osu!lazer 窗口即可导入。`);
+    } catch (caught) {
+      setNotice((caught as CommandError).message ?? String(caught));
+    } finally { setBusy(false); }
+  };
   const completeLeave = () => { const target = pendingNavigation; setLeavePrompt(false); setPendingNavigation(null); if (target) navigate(target); };
   const saveAndLeave = async () => { if (await writeWithAutoDownload()) completeLeave(); };
   const discardAndLeave = completeLeave;
@@ -390,6 +402,7 @@ export function CollectionsPage() {
       <Button onClick={() => setManageOpen(true)} size="sm"><FolderPlus className="size-4" />新建 / 导入</Button>
       <Button disabled={busy} onClick={() => void refresh("stable")} size="sm" variant="secondary"><RefreshCw className="size-3.5" />读取 Stable</Button>
       <Button disabled={busy} onClick={() => void refresh("lazer")} size="sm" variant="secondary"><RefreshCw className="size-3.5" />读取 lazer</Button>
+      <Button disabled={busy} onClick={() => void exportToLazer()} size="sm" variant="secondary"><Share2 className="size-3.5" />导出给 lazer</Button>
       <Button loading={busy} onClick={() => void writeWithAutoDownload()} size="sm"><Save className="size-3.5" />补齐并写回 Stable</Button>
     </>} />
     {notice ? <NotificationCard className="fixed bottom-5 left-1/2 z-[100] -translate-x-1/2" description={notice} onClose={() => setNotice(null)} title="收藏夹提示" tone="info" /> : null}

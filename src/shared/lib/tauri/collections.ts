@@ -44,6 +44,9 @@ export const collectionsApi = {
 
   writeStableCollections: () => call<CollectionWriteResult>("write_stable_collections"),
 
+  exportLazerCollections: (directory: string) =>
+    call<CollectionWriteResult>("export_lazer_collections", { directory }),
+
   getCollectionBackupStatus: (client: OsuClient) => call<CollectionBackupStatus>("get_collection_backup_status", { client }),
 
   createCollectionBackup: (client: OsuClient) => call<CollectionBackupStatus>("create_collection_backup", { client }),

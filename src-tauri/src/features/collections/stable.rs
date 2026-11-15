@@ -741,6 +741,55 @@ pub fn write_stable_collections(
     })
 }
 
+/// 把内部收藏夹写成 lazer 能通过 setup wizard 导入的两个文件。
+///
+/// lazer 只检查目录里有没有 `collection.db`，以及有没有一个 `osu!.import.cfg`；
+/// 后者必须是文件（内容无所谓），所以写空文件当凭证。
+pub(super) fn write_lazer_import_dir(
+    file: &super::service::CollectionFile,
+    target: &Path,
+) -> CommandResult<CollectionWriteResult> {
+    let (db, skipped_entries) = stable_db_for_write(file);
+    let bytes = encode_stable_db(&db)?;
+    fs::write(target.join("collection.db"), bytes)?;
+    fs::write(target.join("osu!.import.cfg"), b"")?;
+    Ok(CollectionWriteResult {
+        written_folders: db.folders.len(),
+        skipped_entries,
+        backup_path: Some(target.display().to_string()),
+    })
+}
+
+/// 校验并归一化导出目录：命令层唯一的前置条件，空值直接拒绝。
+pub(super) fn resolve_lazer_export_dir(directory: &str) -> CommandResult<PathBuf> {
+    let trimmed = directory.trim();
+    if trimmed.is_empty() {
+        return Err(CommandError::new("INVALID_DIRECTORY", "请选择一个导出目录"));
+    }
+    Ok(PathBuf::from(trimmed))
+}
+
+/// Tauri 命令：把 OPP 管理的收藏夹导出成一个可以直接交给 osu!lazer 导入的目录。
+///
+/// lazer 的收藏存在自己的数据库里，不提供任何读写接口，也不能导出。外部把收藏夹送进去
+/// 的唯一通道是 setup wizard 的「从之前的 osu! 安装导入」——它接受**任何**形似 stable
+/// 安装的目录：只要里面有 `collection.db`，并且有一个 `osu!.import.cfg`。
+///
+/// 所以这里不碰 Realm、不需要外部程序，也不要求机器上装过 stable：只写这两个文件，
+/// 用户把目录拖到 lazer 窗口即可。lazer 按集合名精确匹配合并，同名补充谱面、
+/// 新名字建集合、不删除任何东西，因此重复导出是安全的。
+#[tauri::command(async)]
+pub fn export_lazer_collections(
+    directory: String,
+    state: State<'_, AppState>,
+) -> CommandResult<CollectionWriteResult> {
+    let target = resolve_lazer_export_dir(&directory)?;
+    fs::create_dir_all(&target)?;
+    state
+        .collections
+        .update(|file| write_lazer_import_dir(file, &target))
+}
+
 /// Tauri 命令：让指定收藏夹开始参与 `collection.db` 写回。
 #[tauri::command]
 pub async fn enable_collection_stable_sync(folder_id: String, app: AppHandle) -> CommandResult<()> {
