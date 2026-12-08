@@ -21,8 +21,8 @@ export const onboardingSteps: OnboardingStep[] = [
     description: "接下来会用几分钟带你认识 OPP 的主要功能。你可以随时返回上一步，也可以跳过引导。",
   },
   {
-    title: "在线谱面与收藏夹",
-    description: "搜索和试听在线谱面、查看详情并批量下载。下载失败时会自动回退到其他镜像；喜欢的谱面还可以统一加入收藏夹管理。",
+    title: "在线谱面、歌单导入与收藏夹",
+    description: "搜索和试听在线谱面、从网易云歌单或曲目列表批量匹配导入，并统一加入收藏夹管理，支持一键导出到 Stable 或 Lazer。",
     target: '[data-onboarding="online-and-collections"]',
   },
   {

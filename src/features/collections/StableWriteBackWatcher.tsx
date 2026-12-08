@@ -64,7 +64,7 @@ export function StableWriteBackWatcher() {
         if ((caught as CommandError)?.code === "GAME_RUNNING" || disposed) return;
         updateCollectionTask({
           phase: "failed",
-          message: "游戏退出后自动写回收藏夹失败，可到收藏夹页手动“补齐并写回 Stable”重试",
+          message: "游戏退出后自动写回收藏夹失败，可到收藏夹页手动“导出给 Stable”重试",
           errors: [(caught as CommandError)?.message ?? String(caught)],
         });
       } finally {

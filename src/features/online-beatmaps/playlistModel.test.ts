@@ -2,8 +2,11 @@ import { describe, expect, it } from "vitest";
 import type { OnlineBeatmapset } from "../../shared/types/osu";
 import {
   MATCH_CONFIDENCE_THRESHOLD,
+  MAX_SEARCH_PLANS,
   buildPlaylistSearchPlans,
+  dedupeBeatmapsets,
   durationPenalty,
+  extractTitleSearchParts,
   matchScore,
   normalizeSongText,
   parsePlaylistId,
@@ -321,12 +324,14 @@ describe("duration and artist penalties", () => {
   });
 
   it("penalises a clip-sized difference but still keeps the song", () => {
-    // 用户决策：TV Size 算同一首歌，所以只降权，不判死。
-    expect(durationPenalty(260_000, makeSet([200]))).toBeCloseTo(0.85, 5);
+    // 歌单原曲（260s）比谱面（200s）长 60s（常见 TV Size / Cut Ver.），非对称温和衰减 0.88。
+    expect(durationPenalty(260_000, makeSet([200]))).toBeCloseTo(0.88, 5);
   });
 
   it("punishes a difference that suggests another song entirely", () => {
-    expect(durationPenalty(400_000, makeSet([200]))).toBeCloseTo(0.25, 5);
+    // 原曲 400s vs 谱面 200s（差 200s > 160s）降至 0.3；反之原曲 90s vs 谱面 240s（谱面反长 150s）陡降到 0.2。
+    expect(durationPenalty(400_000, makeSet([200]))).toBeCloseTo(0.3, 5);
+    expect(durationPenalty(90_000, makeSet([240]))).toBeCloseTo(0.2, 5);
   });
 
   it("compares against the closest difficulty, so a TV Size map still matches the full song", () => {
@@ -342,8 +347,8 @@ describe("duration and artist penalties", () => {
       { title: "RPG", artist: "Batsu", line: 1, durationMs: 260_000 },
       set,
     );
-    // 0.75 × 0.6（歌手）× 0.85（时长）
-    expect(score).toBeCloseTo(0.3825, 4);
+    // 0.75 × 0.6（歌手）× 0.88（非对称剪辑版时长）
+    expect(score).toBeCloseTo(0.396, 4);
   });
 });
 
@@ -359,7 +364,7 @@ describe("playlist search plans", () => {
       query: "",
       title: "RPG",
       artist: "Yooh",
-      status: "ranked",
+      status: "leaderboard",
       sort: "relevance_desc",
       ruleset: "osu",
     });
@@ -404,5 +409,123 @@ describe("playlist search plans", () => {
 
   it("returns no plan when the entry has no usable title", () => {
     expect(buildPlaylistSearchPlans({ title: "  ", artist: "Yooh", line: 1 }, "osu")).toEqual([]);
+  });
+
+  it("supports multi-mode null ruleset, status scopes, single-variable aliases within cap, and default-off free text", () => {
+    const plans = buildPlaylistSearchPlans(
+      {
+        title: "紅蓮華",
+        artist: "織部里沙",
+        line: 1,
+        titleAliases: ["Gurenge"],
+        artistAliases: ["LiSA"],
+      },
+      null,
+      { statusScope: "ranked" },
+    );
+    expect(plans.length).toBeLessThanOrEqual(MAX_SEARCH_PLANS);
+    expect(plans.every((plan) => plan.query.ruleset === null && plan.query.status === "ranked")).toBe(true);
+    expect(plans.map((plan) => plan.label)).toContain("title+artist-alias");
+    expect(plans.map((plan) => plan.label)).toContain("title-alias+artist");
+    expect(plans.map((plan) => plan.label)).not.toContain("free-text");
+
+    const withFallback = buildPlaylistSearchPlans(
+      { title: "RPG", artist: "Yooh", line: 1 },
+      "mania",
+      { statusScope: "any", allowFreeTextFallback: true },
+    );
+    const lastFallback = withFallback[withFallback.length - 1];
+    expect(lastFallback?.label).toBe("free-text");
+    expect(lastFallback?.query.query).toBe("RPG Yooh");
+  });
+});
+
+describe("title cleaning, short-word guard, CJK bigram, and status priority", () => {
+  it("strips whitelisted suffixes, extracts feat artists, splits cross-script slash, and guards non-noise", () => {
+    expect(extractTitleSearchParts("Blue Zenith - 2020 Remaster")).toEqual({
+      primary: "Blue Zenith",
+      aliases: [],
+      featuredArtists: [],
+    });
+    expect(extractTitleSearchParts("Duplicity Shade feat. Sennzai")).toEqual({
+      primary: "Duplicity Shade",
+      aliases: [],
+      featuredArtists: ["Sennzai"],
+    });
+    expect(extractTitleSearchParts("打上花火 / Uchiage Hanabi")).toEqual({
+      primary: "打上花火",
+      aliases: ["Uchiage Hanabi"],
+      featuredArtists: [],
+    });
+    expect(extractTitleSearchParts("千本桜 (Senbonzakura)")).toEqual({
+      primary: "千本桜",
+      aliases: ["Senbonzakura"],
+      featuredArtists: [],
+    });
+    expect(extractTitleSearchParts("AC/DC - Chapter II").primary).toBe("AC/DC - Chapter II");
+    expect(extractTitleSearchParts("Ｂｌｕｅ　Ｚｅｎｉｔｈ").primary).toBe("Blue Zenith");
+  });
+
+  it("blocks ultra-short Latin titles from false-positive includes matches", () => {
+    const score = matchScore(
+      { title: "Go", artist: "Artist", line: 1 },
+      beatmapset({ id: 1, title: "Go Beyond The Endless Horizon", artist: "Artist" }),
+    );
+    expect(score).toBe(0);
+  });
+
+  it("scores near-identical CJK titles via character bigrams instead of collapsing to zero", () => {
+    const score = matchScore(
+      { title: "最終鬼畜妹フランドール", artist: "ビートまりお", line: 1 },
+      beatmapset({ id: 1, title: "最終鬼畜妹フランドールS", artist: "ビートまりお" }),
+    );
+    expect(score).toBeGreaterThanOrEqual(MATCH_CONFIDENCE_THRESHOLD);
+  });
+
+  it("cross-matches NetEase title and artist aliases without artist mismatch penalty", () => {
+    const score = matchScore(
+      {
+        title: "红莲华",
+        artist: "织部里沙",
+        line: 1,
+        titleAliases: ["Gurenge"],
+        artistAliases: ["LiSA"],
+      },
+      beatmapset({ id: 1, title: "Gurenge", artist: "LiSA" }),
+    );
+    expect(score).toBe(1);
+  });
+
+  it("accepts Loved maps by default in leaderboard scope while keeping Ranked ahead in tie bands", () => {
+    const lovedOnly = pickBestCandidate(
+      { title: "Fields Of Despair", artist: "DragonForce", line: 1 },
+      [beatmapset({ id: 10, title: "Fields Of Despair", artist: "DragonForce", status: "loved", favourite_count: 5000 })],
+    );
+    expect(lovedOnly?.beatmapset.id).toBe(10);
+
+    const tie = pickBestCandidate(
+      { title: "Fields Of Despair", artist: "DragonForce", line: 1 },
+      [
+        beatmapset({ id: 10, title: "Fields Of Despair", artist: "DragonForce", status: "loved", favourite_count: 9000 }),
+        beatmapset({ id: 11, title: "Fields Of Despair", artist: "DragonForce", status: "ranked", favourite_count: 200 }),
+      ],
+    );
+    expect(tie?.beatmapset.id).toBe(11);
+
+    const rankedOnly = pickBestCandidate(
+      { title: "Fields Of Despair", artist: "DragonForce", line: 1 },
+      [beatmapset({ id: 10, title: "Fields Of Despair", artist: "DragonForce", status: "loved" })],
+      { statusScope: "ranked" },
+    );
+    expect(rankedOnly).toBeNull();
+  });
+
+  it("dedupes beatmapsets by id while preserving order", () => {
+    const sets = dedupeBeatmapsets([
+      beatmapset({ id: 2 }),
+      beatmapset({ id: 1 }),
+      beatmapset({ id: 2 }),
+    ]);
+    expect(sets.map((s) => s.id)).toEqual([2, 1]);
   });
 });

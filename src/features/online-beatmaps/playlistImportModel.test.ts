@@ -408,4 +408,30 @@ describe("toCollectionCandidates", () => {
     expect(candidates).toHaveLength(1);
     expect(candidates[0]).toMatchObject({ beatmap_id: null, beatmapset_id: 2, ruleset: "mania" });
   });
+
+  it("deduplicates repeated beatmapsets and respects statusScope filtering", () => {
+    const dup = beatmapset(5, "Duplicity Shade", "Sennzai", { status: "loved" });
+    const rows = applySearchResult(createRows([song]), "entry-12", [dup, dup], { statusScope: "leaderboard" });
+    expect(rows[0].status).toBe("matched");
+    expect(rows[0].candidates).toHaveLength(1);
+
+    const rankedOnly = applySearchResult(createRows([song]), "entry-12", [dup], { statusScope: "ranked" });
+    expect(rankedOnly[0].status).toBe("unmatched");
+  });
+
+  it("forwards NetEase title and artist aliases from backend tracks", () => {
+    const entries = entriesFromTracks([
+      {
+        title: "紅蓮華",
+        artist: "織部里沙",
+        duration_ms: 237_000,
+        title_aliases: ["Gurenge"],
+        artist_aliases: ["LiSA"],
+      },
+    ]);
+    expect(entries[0]).toMatchObject({
+      titleAliases: ["Gurenge"],
+      artistAliases: ["LiSA"],
+    });
+  });
 });

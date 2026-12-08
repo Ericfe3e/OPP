@@ -21,6 +21,7 @@ const BATCH_INTERVAL: Duration = Duration::from_millis(300);
 const MAX_TRACKS: usize = 2000;
 const MIN_PLAYLIST_ID_LEN: usize = 4;
 const MAX_PLAYLIST_ID_LEN: usize = 20;
+const MAX_ALIASES_PER_FIELD: usize = 3;
 
 // ---------------------------------------------------------------------------
 // 外部契约：只声明实际读取的字段。
@@ -80,12 +81,30 @@ struct RawSong {
     /// 时长（毫秒），旧版字段。
     #[serde(default)]
     duration: Option<u64>,
+    /// 曲目标题别名（新版字段）。
+    #[serde(default)]
+    alia: Vec<String>,
+    /// 曲目标题别名（旧版字段，`api/song/detail` 常返回此名）。
+    #[serde(default)]
+    alias: Vec<String>,
+    /// 曲目译名（新版字段）。
+    #[serde(default)]
+    tns: Vec<String>,
+    /// 曲目译名（旧版字段）。
+    #[serde(rename = "transNames", default)]
+    trans_names: Vec<String>,
 }
 
 #[derive(Debug, Deserialize)]
 struct RawArtist {
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    alias: Vec<String>,
+    #[serde(default)]
+    tns: Vec<String>,
+    #[serde(default)]
+    trans: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -114,14 +133,81 @@ pub(crate) fn validate_playlist_id(playlist_id: &str) -> CommandResult<String> {
     ))
 }
 
-/// 多歌手以 `" / "` 连接，与前端 `splitArtists` 的拆分规则对齐。
-fn artists_of(song: &RawSong) -> String {
-    let list = if song.ar.is_empty() {
+/// 判定是否为网易云常见的“动画/游戏/影视剧主题曲”纯备注文本，而非真实曲名别名。
+fn is_media_note_alias(value: &str) -> bool {
+    if !(value.contains('《') && value.contains('》')) {
+        return false;
+    }
+    const NOTE_MARKERS: [&str; 12] = [
+        "片头曲",
+        "片尾曲",
+        "主题曲",
+        "插曲",
+        "印象曲",
+        "角色歌",
+        "宣传曲",
+        "推广曲",
+        "OP",
+        "ED",
+        "BGM",
+        "OST",
+    ];
+    let upper = value.to_uppercase();
+    NOTE_MARKERS
+        .iter()
+        .any(|marker| value.contains(marker) || upper.contains(marker))
+}
+
+/// 清洗并去重别名列表：剔除空白、纯数字、纯标点、纯影视备注及与主名称重复的项。
+fn sanitize_aliases<'a, I>(primaries: &[&str], raw: I, limit: usize) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    let mut seen: Vec<String> = primaries
+        .iter()
+        .map(|item| item.trim().to_lowercase())
+        .filter(|item| !item.is_empty())
+        .collect();
+    let mut result = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || is_media_note_alias(trimmed) {
+            continue;
+        }
+        // 纯数字或纯标点不含检索信息，跳过。
+        if !trimmed.chars().any(char::is_alphanumeric)
+            || trimmed
+                .chars()
+                .all(|ch| ch.is_ascii_digit() || ch.is_whitespace())
+        {
+            continue;
+        }
+        let lowered = trimmed.to_lowercase();
+        if seen.iter().any(|existing| existing == &lowered) {
+            continue;
+        }
+        seen.push(lowered);
+        result.push(trimmed.to_string());
+        if result.len() >= limit {
+            break;
+        }
+    }
+    result
+}
+
+/// 读取曲目的歌手数组（新旧字段兼容）。
+fn song_artists(song: &RawSong) -> &[RawArtist] {
+    if song.ar.is_empty() {
         &song.artists
     } else {
         &song.ar
-    };
-    list.iter()
+    }
+}
+
+/// 多歌手以 `" / "` 连接，与前端 `splitArtists` 的拆分规则对齐。
+fn artists_of(song: &RawSong) -> String {
+    song_artists(song)
+        .iter()
         .map(|artist| artist.name.trim())
         .filter(|name| !name.is_empty())
         .collect::<Vec<_>>()
@@ -138,12 +224,39 @@ fn track_from_song(song: &RawSong) -> NeteaseTrack {
         .or_else(|| song.album.as_ref().map(|album| album.name.as_str()))
         .map(str::trim)
         .unwrap_or_default();
+    let title = song.name.trim().to_string();
+    let title_aliases = sanitize_aliases(
+        &[title.as_str()],
+        song.alia
+            .iter()
+            .chain(song.alias.iter())
+            .chain(song.tns.iter())
+            .chain(song.trans_names.iter())
+            .map(String::as_str),
+        MAX_ALIASES_PER_FIELD,
+    );
+    let artists = song_artists(song);
+    let primary_artists: Vec<&str> = artists.iter().map(|artist| artist.name.as_str()).collect();
+    let artist_aliases = sanitize_aliases(
+        &primary_artists,
+        artists.iter().flat_map(|artist| {
+            artist
+                .alias
+                .iter()
+                .chain(artist.tns.iter())
+                .map(String::as_str)
+                .chain(artist.trans.as_deref())
+        }),
+        MAX_ALIASES_PER_FIELD,
+    );
     NeteaseTrack {
         song_id: song.id,
-        title: song.name.trim().to_string(),
+        title,
         artist: artists_of(song),
         album: album_name.to_string(),
         duration_ms: song.dt.or(song.duration).unwrap_or(0),
+        title_aliases,
+        artist_aliases,
     }
 }
 
@@ -447,5 +560,44 @@ mod tests {
         // 方括号必须编码成 %5B / %5D，否则会被网关截断。
         assert!(url.contains("%5B1499588333"));
         assert!(url.contains("%5D"));
+    }
+
+    #[test]
+    fn parses_and_sanitizes_title_and_artist_aliases() {
+        let songs = parse_songs(json!({
+            "songs": [{
+                "id": 2026u64,
+                "name": "紅蓮華",
+                "alia": ["动画《鬼灭之刃》片头曲", "Gurenge", "紅蓮華", "12345", "   "],
+                "tns": ["红莲华", "gurenge"],
+                "ar": [{
+                    "name": "LiSA",
+                    "alias": ["織部里沙", "lisa", "Oribe Risa"],
+                    "trans": "里沙"
+                }]
+            }]
+        }));
+        let track = track_from_song(&songs[0]);
+        assert_eq!(track.title_aliases, vec!["Gurenge", "红莲华"]);
+        assert_eq!(track.artist_aliases, vec!["織部里沙", "Oribe Risa", "里沙"]);
+    }
+
+    #[test]
+    fn reads_legacy_alias_and_trans_names_fields() {
+        let songs = parse_songs(json!({
+            "songs": [{
+                "id": 2027u64,
+                "name": "最終舞曲",
+                "alias": ["Final Waltz"],
+                "transNames": ["最终舞曲"],
+                "artists": [{
+                    "name": "かめりあ",
+                    "alias": ["Camellia"]
+                }]
+            }]
+        }));
+        let track = track_from_song(&songs[0]);
+        assert_eq!(track.title_aliases, vec!["Final Waltz", "最终舞曲"]);
+        assert_eq!(track.artist_aliases, vec!["Camellia"]);
     }
 }

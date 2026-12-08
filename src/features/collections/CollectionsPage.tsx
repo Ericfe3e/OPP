@@ -3,7 +3,7 @@ import * as Dialog from "@radix-ui/react-dialog";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useQueryClient } from "@tanstack/react-query";
-import { useBeforeUnload, useNavigate } from "react-router-dom";
+import { useBeforeUnload, useLocation, useNavigate } from "react-router-dom";
 import {
   FileInput,
   FolderPlus,
@@ -17,30 +17,40 @@ import { NotificationCard } from "../../shared/components/notifications";
 import { AppDialog } from "../../shared/components/AppDialog";
 import { APP_TIME_ZONE } from "../../shared/lib/format";
 import { CollectionExplorer } from "./CollectionExplorer";
-import { LazerExportDialog } from "./LazerExportDialog";
+import { LazerExportDialog, type LazerExportOptions } from "./LazerExportDialog";
+import { StableExportDialog, type StableExportOptions } from "./StableExportDialog";
 import { desktopApi } from "../../shared/lib/tauri";
 import type {
   CollectionSharePreview,
   BeatmapDownloadProgress,
   BeatmapDownloadResult,
+  CollectionDownloadItem,
   CommandError,
+  Ruleset,
 } from "../../shared/types/osu";
 import { resolveDefaultDownloadProvider } from "../online-beatmaps/downloadProvider";
 import { createDownloadProgressDisplay } from "../online-beatmaps/downloadProgressDisplay";
 import { collectionsQueryKey, collectionSummariesKey, collectionEntriesKey, useCollectionSummaries, useRefreshCollections } from "./api";
 import { beginCollectionTask, throwIfCollectionTaskCancelled, updateCollectionTask } from "./taskStatus";
+import { ImportRulesetPicker } from "./ImportRulesetPicker";
+import { ALL_IMPORT_RULESETS, filterEntriesByRuleset, readImportRulesets, writeImportRulesets } from "./importRuleset";
 
 function ImportPreviewDialog({
   preview,
   busy,
+  importRulesets,
+  onImportRulesetsChange,
   onCancel,
   onConfirm,
 }: {
   preview: CollectionSharePreview | null;
   busy: boolean;
+  importRulesets: readonly Ruleset[];
+  onImportRulesetsChange: (next: Ruleset[]) => void;
   onCancel: () => void;
   onConfirm: () => void;
 }) {
+  const rulesetInvalid = Boolean(preview?.downloadable_count) && importRulesets.length === 0;
   return (
     <Dialog.Root onOpenChange={(open) => !open && onCancel()} open={Boolean(preview)}>
       <Dialog.Portal>
@@ -76,9 +86,26 @@ function ImportPreviewDialog({
                   ))}
                 </div>}</PaginatedList>
               </div>
+              {preview.downloadable_count > 0 ? (
+                <div className="flex flex-wrap items-center justify-between gap-2 border-t border-white/[0.08] px-5 py-3">
+                  <span className="text-xs font-medium text-slate-300">补齐模式范围</span>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ImportRulesetPicker value={importRulesets} onChange={onImportRulesetsChange} />
+                    {rulesetInvalid ? <small className="text-xs text-amber-300">请至少选择一种模式</small> : null}
+                  </div>
+                </div>
+              ) : null}
               <div className="flex justify-end gap-2 border-t border-white/[0.08] p-5">
                 <Button disabled={busy} onClick={onCancel} variant="ghost">取消</Button>
-                <Button loading={busy} onClick={onConfirm}>{preview.downloadable_count ? "导入并自动补齐" : "确认导入为新收藏夹"}</Button>
+                <Button
+                  disabled={rulesetInvalid}
+                  loading={busy}
+                  onClick={onConfirm}
+                  title={rulesetInvalid ? "请至少选择一种模式" : undefined}
+                  variant="primary"
+                >
+                  {preview.downloadable_count ? "导入并自动补齐" : "确认导入为新收藏夹"}
+                </Button>
               </div>
             </>
           ) : null}
@@ -99,6 +126,11 @@ export function CollectionsPage() {
   const [notice, setNotice] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [lazerExportOpen, setLazerExportOpen] = useState(false);
+  const [stableExportOpen, setStableExportOpen] = useState(false);
+  // 补齐 / 写入流程的模式范围：四项全选为默认（与历史行为一致），持久化在独立 key，
+  // 与 ModeContext 的全局浏览模式（opp.global-ruleset）语义不同、互不影响。
+  const [importRulesets, setImportRulesets] = useState<Ruleset[]>(readImportRulesets);
+  const toggleImportRulesets = (next: Ruleset[]) => { setImportRulesets(next); writeImportRulesets(next); };
   const refresh = async (client: "stable" | "lazer") => {
     setBusy(true);
     setNotice(null);
@@ -112,9 +144,13 @@ export function CollectionsPage() {
     }
   };
   const collectionDownloadActive = useRef(false);
+  // downloadFoldersToGame 在「无事可做」时留下的原因文案，finalize 沿用而不是覆盖成笼统提示。
+  const emptyDownloadNoticeRef = useRef<string | null>(null);
   const [leavePrompt, setLeavePrompt] = useState(false);
   const [pendingNavigation, setPendingNavigation] = useState<string | null>(null);
+  const location = useLocation();
   const navigate = useNavigate();
+  const handledAutoDownloadRef = useRef<string | null>(null);
   const hasUnsavedChanges = collections.data?.folders.some((folder) => folder.pending_write && folder.stable_sync !== false) ?? false;
 
   useEffect(() => {
@@ -176,15 +212,57 @@ export function CollectionsPage() {
       ]);
     }
   }, [queryClient]);
-  const downloadFoldersToGame = useCallback(async (folderIds: string[]) => {
+  /**
+   * 模式范围筛选：四项全选时直通（与历史行为完全一致，零额外请求）；部分选中时
+   * 分页读出各收藏夹条目，取「所选模式 + ruleset 为 null 的老条目」所属的谱面集，
+   * 只补齐这些集的缺失曲包。Stable 补齐与 lazer 导出补齐共用同一套纯筛选逻辑。
+   */
+  const filterDownloadItemsByRuleset = useCallback(async (
+    folderIds: string[],
+    detectedItems: CollectionDownloadItem[],
+  ): Promise<{ items: CollectionDownloadItem[]; rulesetFiltered: CollectionDownloadItem[] | null }> => {
+    let rulesetFiltered: CollectionDownloadItem[] | null = null;
+    if (importRulesets.length === 0) {
+      rulesetFiltered = [];
+    } else if (importRulesets.length !== ALL_IMPORT_RULESETS.length) {
+      const revisions = new Map((collections.data?.folders ?? []).map((folder) => [folder.id, folder.revision]));
+      const allowedSets = new Set<number>();
+      for (const folderId of folderIds) {
+        let offset = 0;
+        for (;;) {
+          const page = await desktopApi.queryCollectionEntries(folderId, offset, 200, revisions.get(folderId) ?? 0);
+          for (const entry of filterEntriesByRuleset(page.items, importRulesets)) {
+            if (entry.beatmapset_id != null) allowedSets.add(entry.beatmapset_id);
+          }
+          if (!page.items.length || offset + page.items.length >= page.total) break;
+          offset += page.items.length;
+        }
+      }
+      rulesetFiltered = detectedItems.filter((item) => allowedSets.has(item.beatmapset_id));
+    }
+    const effectiveItems = rulesetFiltered ?? detectedItems;
+    const items = [...new Map(effectiveItems.map((item) => [item.beatmapset_id, item])).values()];
+    return { items, rulesetFiltered };
+  }, [collections.data, importRulesets]);
+
+  const downloadFoldersToGame = useCallback(async (
+    folderIds: string[],
+    options?: { deleteArchives?: boolean },
+  ) => {
+    const deleteArchives = options?.deleteArchives ?? true;
     await desktopApi.beginCollectionTask();
     setNotice("正在检查收藏夹中的缺失谱面…");
     beginCollectionTask({ phase: "checking", message: "正在检查收藏夹中的缺失谱面和旧 MD5…", processed: 0, total: 0, errors: [] });
     const detectedItems = await desktopApi.getCollectionDownloadItems(folderIds);
     throwIfCollectionTaskCancelled();
-    const items = [...new Map(detectedItems.map((item) => [item.beatmapset_id, item])).values()];
+    const { items, rulesetFiltered } = await filterDownloadItemsByRuleset(folderIds, detectedItems);
     if (!items.length) {
-      updateCollectionTask({ phase: "completed", message: "没有需要下载的缺失曲包" });
+      // 两种「无事可做」分开说：真没有缺失（原行为），或缺失全被模式筛掉（新增，不许静默成功）。
+      const rulesetEmpty = rulesetFiltered !== null && detectedItems.length > 0;
+      const message = rulesetEmpty ? "所选模式下没有需要补齐的谱面" : "没有需要下载的缺失曲包";
+      emptyDownloadNoticeRef.current = rulesetEmpty ? message : null;
+      if (rulesetEmpty) setNotice(message);
+      updateCollectionTask({ phase: "completed", message });
       return null;
     }
 
@@ -195,7 +273,10 @@ export function CollectionsPage() {
 
     const settings = await desktopApi.getSettings();
     const root = stable.install_root.replace(/[\\/]+$/, "");
-    const destination = settings.beatmap_download_directory || `${root}\\OPP Downloads`;
+    // 开启自动删除 .osz 时统一下载到游戏目录内隔离缓存，避免污染用户桌面或常规下载目录。
+    const destination = deleteArchives
+      ? `${root}\\.opp-stable-cache`
+      : (settings.beatmap_download_directory || `${root}\\OPP Downloads`);
     collectionDownloadActive.current = true;
     setNotice(`准备下载 ${items.length} 个缺失曲包…`);
     updateCollectionTask({ phase: "downloading", message: `准备下载 ${items.length} 个缺失曲包…`, processed: 0, total: items.length });
@@ -245,7 +326,7 @@ export function CollectionsPage() {
           total: paths.length,
           errors: failures.map((failure) => `#${failure.beatmapset_id} ${failure.title}：${failure.message}`),
         });
-        const install = await desktopApi.installCollectionDownloads(folderIds, paths);
+        const install = await desktopApi.installCollectionDownloads(folderIds, paths, deleteArchives);
         throwIfCollectionTaskCancelled();
         installedSets += install.installed_sets;
         extractedSets += install.extracted_sets;
@@ -259,24 +340,30 @@ export function CollectionsPage() {
       return {
         download: { destination, total: items.length, completed, skipped, failed, cancelled: false, failures, completed_paths: archivePaths },
         install: { installed_sets: installedSets, extracted_sets: extractedSets, resolved_entries: resolvedEntries, unresolved_entries: unresolvedEntries },
+        deleteArchives,
       };
     } finally {
       collectionDownloadActive.current = false;
     }
-  }, [changed]);
+  }, [changed, filterDownloadItemsByRuleset]);
   const downloadMissingBeatmapsToGame = useCallback(() => downloadFoldersToGame((collections.data?.folders ?? []).filter((folder) => folder.source !== "lazer" && folder.stable_sync !== false).map((folder) => folder.id)), [collections.data?.folders, downloadFoldersToGame]);
-  const finalizeCollections = useCallback(async (completed: Awaited<ReturnType<typeof downloadFoldersToGame>>) => {
+  const finalizeCollections = useCallback(async (
+    completed: Awaited<ReturnType<typeof downloadFoldersToGame>>,
+    options?: { launchStable?: boolean },
+  ) => {
+    const rebuildOsuDb = Boolean(completed && completed.install.extracted_sets > 0);
+    const launchStable = options?.launchStable ?? false;
     setBusy(true);
     try {
       throwIfCollectionTaskCancelled();
       setNotice("正在安全写回 osu!stable/collection.db…");
       updateCollectionTask({ phase: "writing", message: "曲包 MD5 已准备完成，正在统一写回 collection.db…", processed: 0, total: 1 });
-      // osu! 运行中写 collection.db 会被游戏退出时覆盖（且不安全），此时只延期：
+      // osu! 运行中写 collection.db 会被游戏退出时覆盖（且无法安全重建 osu!.db），此时延期：
       // 下载与解压已完成，写回由 StableWriteBackWatcher 在游戏退出后自动补上。
       let written: Awaited<ReturnType<typeof desktopApi.writeStableCollections>> | null = null;
       let deferred = false;
       try {
-        written = await desktopApi.writeStableCollections();
+        written = await desktopApi.writeStableCollections({ rebuildOsuDb, launchStable });
       } catch (caught) {
         // 游戏运行中：延期由全局监视器在游戏退出后补写。
         if ((caught as CommandError)?.code === "GAME_RUNNING") {
@@ -286,7 +373,7 @@ export function CollectionsPage() {
           // 先合并游戏侧收藏再重试一次，免去用户手动“读取 Stable”。
           await desktopApi.refreshCollections("stable");
           throwIfCollectionTaskCancelled();
-          written = await desktopApi.writeStableCollections();
+          written = await desktopApi.writeStableCollections({ rebuildOsuDb, launchStable });
         } else {
           throw caught;
         }
@@ -294,25 +381,32 @@ export function CollectionsPage() {
       throwIfCollectionTaskCancelled();
       if (deferred) {
         const message = completed
-          ? `${completed.install.extracted_sets} 个曲包已解压进 Songs（进入 osu! 歌曲列表后按几次 F5 刷新即可看到）；检测到 osu! 正在运行，收藏夹将在游戏退出后自动写回，重启 osu! 后在游戏内生效。`
-          : "检测到 osu! 正在运行，收藏夹更改将在游戏退出后自动写回（重启 osu! 后在游戏内生效）。";
+          ? `${completed.install.extracted_sets} 个曲包已解压进 Songs；检测到 osu!stable 正在运行，请先关闭游戏，OPP 会在退出后自动写回收藏夹（如需让新曲包完整入库，关闭游戏后再点一次“导出给 Stable”）。`
+          : "检测到 osu!stable 正在运行，收藏夹更改将在游戏退出后自动写回（重启 osu! 后在游戏内生效）。";
         setNotice(message);
         updateCollectionTask({ phase: "completed", message, processed: 1, total: 1 });
         changed();
         return true;
       }
       if (!completed) {
-        const message = `已写回 ${written!.written_folders} 个收藏夹，没有需要导入的缺失曲包。`;
+        // downloadFoldersToGame 在「无事可做」时已把原因写进 emptyDownloadNoticeRef
+        // （含「缺失全被模式筛掉」的情况），这里沿用，不覆盖成笼统提示。
+        const fallback = `已写回 ${written!.written_folders} 个收藏夹，没有需要下载的缺失曲包${launchStable ? "，已自动启动 osu!stable" : ""}。`;
+        const message = emptyDownloadNoticeRef.current ?? fallback;
+        emptyDownloadNoticeRef.current = null;
         setNotice(message);
         updateCollectionTask({ phase: "completed", message, processed: 1, total: 1 });
         changed();
         return true;
       }
-      // 曲包已在 install 步骤解压进 Songs（不依赖 osu! 启动时序），这里只汇总结果：
+      // 曲包已在 install 步骤解压进 Songs，并按需完成 osu!.db 备份重建与自动清理 .osz：
       // 部分下载失败不影响整体完成态，失败项仍列在错误信息里供逐个处理。
       const extracted = completed.install.extracted_sets;
       const errors = completed.download.failures.map((failure) => `#${failure.beatmapset_id} ${failure.title}：${failure.message}`);
-      const message = `已写回 ${written!.written_folders} 个收藏夹，${extracted} 个曲包已解压进 Songs；进入 osu! 歌曲列表后按几次 F5 刷新，新曲包文件夹才会出现（游戏未运行时启动 osu! 即自动扫描）${errors.length ? `；${errors.length} 项下载失败` : ""}。`;
+      const cleanupHint = completed.deleteArchives ? "并自动清理临时 .osz 曲包" : "";
+      const rebuildHint = rebuildOsuDb ? "，已自动备份并移走 osu!.db 以触发全量入库（旧库留作 osu!.db.opp-bak）" : "";
+      const launchHint = launchStable ? "，已自动启动 osu!stable 载入新谱面与收藏夹" : "；启动 osu!stable 后将自动全量扫描入库";
+      const message = `已写回 ${written!.written_folders} 个收藏夹，${extracted} 个曲包已解压进 Songs${cleanupHint}${rebuildHint}${launchHint}${errors.length ? `；${errors.length} 项下载失败` : ""}。`;
       setNotice(message);
       updateCollectionTask({ phase: "completed", message, processed: completed.download.total, total: completed.download.total, errors });
       changed();
@@ -326,7 +420,7 @@ export function CollectionsPage() {
       setBusy(false);
     }
   }, [changed]);
-  const downloadOneFolder = async (folderId: string) => {
+  const downloadOneFolder = useCallback(async (folderId: string) => {
     try {
       if (collections.data?.folders.find((folder) => folder.id === folderId)?.stable_sync === false) {
         await desktopApi.enableCollectionStableSync(folderId);
@@ -339,7 +433,16 @@ export function CollectionsPage() {
       updateCollectionTask({ phase: "failed", message: "收藏夹补齐失败", errors: [message] });
       throw caught;
     }
-  };
+  }, [changed, collections.data?.folders, downloadFoldersToGame, finalizeCollections]);
+
+  // 歌单导入页勾选「写入后自动补齐缺失谱面」跳转过来时，自动启动该收藏夹补齐，并立即清空路由 state 防刷新重跑。
+  useEffect(() => {
+    const folderId = (location.state as { autoDownloadFolderId?: string } | null)?.autoDownloadFolderId;
+    if (!folderId || !collections.data || handledAutoDownloadRef.current === folderId) return;
+    handledAutoDownloadRef.current = folderId;
+    navigate("/collections", { replace: true, state: null });
+    void downloadOneFolder(folderId).catch(() => undefined);
+  }, [collections.data, downloadOneFolder, location.state, navigate]);
 
   useEffect(() => {
     if (!collections.data) return;
@@ -350,7 +453,7 @@ export function CollectionsPage() {
         setNotice(status.game_changed ? "游戏收藏夹已变更，点击“读取 Stable”将重新读取 Stable 数据。" : "软件收藏夹有待写回的更改。");
       }
       if (status.missing_downloadable_count > 0) {
-        setNotice(`收藏夹发现 ${status.missing_downloadable_count} 个缺失谱面集，可点击“补齐并写回 Stable”处理。`);
+        setNotice(`收藏夹发现 ${status.missing_downloadable_count} 个缺失谱面集，可点击“导出给 Stable”处理。`);
       }
     }).catch(() => undefined);
     return () => { cancelled = true; };
@@ -383,20 +486,130 @@ export function CollectionsPage() {
       setBusy(false);
     }
   };
-  const exportToLazer = async (folderIds: string[]) => {
+  const exportToStable = async (folderIds: string[], options: StableExportOptions) => {
+    setStableExportOpen(false);
+    setBusy(true);
+    try {
+      const folderMap = new Map((collections.data?.folders ?? []).map((folder) => [folder.id, folder]));
+      for (const folderId of folderIds) {
+        if (folderMap.get(folderId)?.stable_sync === false) {
+          await desktopApi.enableCollectionStableSync(folderId);
+        }
+      }
+      const completed = await downloadFoldersToGame(folderIds, { deleteArchives: options.deleteArchives });
+      return await finalizeCollections(completed, { launchStable: options.autoLaunch });
+    } catch (caught) {
+      const message = (caught as CommandError).message ?? String(caught);
+      setNotice(message);
+      updateCollectionTask({ phase: "failed", message: "导出给 Stable 失败", errors: [message] });
+      return false;
+    } finally {
+      setBusy(false);
+    }
+  };
+  const exportToLazer = async (folderIds: string[], options: LazerExportOptions) => {
     setLazerExportOpen(false);
     const directory = await open({ directory: true, multiple: false });
     if (typeof directory !== "string") return;
     setBusy(true);
+    let taskStarted = false;
     try {
-      const result = await desktopApi.exportLazerBundle(directory, folderIds);
-      const missing = result.missing_maps > 0
-        ? `；另有 ${result.missing_maps} 个难度本地没有文件，未随行（可在收藏夹页补齐后重新导出）`
+      const archivePaths: string[] = [];
+      const downloadFailures: BeatmapDownloadResult["failures"] = [];
+      let rulesetEmpty = false;
+      if (options.downloadMissing && importRulesets.length > 0) {
+        await desktopApi.beginCollectionTask();
+        taskStarted = true;
+        setNotice("正在检查所选收藏夹的缺失谱面…");
+        beginCollectionTask({ phase: "checking", message: "正在检查要导出到 lazer 的缺失谱面…", processed: 0, total: 0, errors: [] });
+        const detectedItems = await desktopApi.getCollectionDownloadItems(folderIds);
+        throwIfCollectionTaskCancelled();
+        const { items, rulesetFiltered } = await filterDownloadItemsByRuleset(folderIds, detectedItems);
+        rulesetEmpty = rulesetFiltered !== null && detectedItems.length > 0 && items.length === 0;
+        if (items.length > 0) {
+          const settings = await desktopApi.getSettings();
+          const trimmedDir = directory.replace(/[\\/]+$/, "");
+          // 开启自动删除 .osz 时固定下载到导出目录内临时缓存，绝不污染用户桌面或默认下载目录。
+          const destination = options.deleteArchives
+            ? `${trimmedDir}\\.opp-lazer-cache`
+            : (settings.beatmap_download_directory || `${trimmedDir}\\.opp-lazer-cache`);
+          collectionDownloadActive.current = true;
+          try {
+            const BATCH_LIMIT = 500;
+            const batches: (typeof items)[] = [];
+            for (let offset = 0; offset < items.length; offset += BATCH_LIMIT) batches.push(items.slice(offset, offset + BATCH_LIMIT));
+            let processed = 0;
+            setNotice(`正在下载 ${items.length} 个缺失曲包，准备打包到 lazer 导出目录…`);
+            updateCollectionTask({ phase: "downloading", message: `准备下载 ${items.length} 个缺失曲包…`, processed: 0, total: items.length });
+            for (let index = 0; index < batches.length; index++) {
+              const download = await desktopApi.downloadOnlineBeatmapsets({
+                destination,
+                provider: resolveDefaultDownloadProvider(settings),
+                overwrite: false,
+                include_video: settings.include_video_in_beatmap_downloads,
+                open_after_download: false,
+                items: batches[index],
+              });
+              throwIfCollectionTaskCancelled();
+              processed += download.completed + download.skipped + download.failed;
+              downloadFailures.push(...download.failures);
+              archivePaths.push(...(download.completed_paths ?? []));
+              updateCollectionTask({
+                phase: "downloading",
+                message: `已下载 ${index + 1}/${batches.length} 批，累计 ${archivePaths.length} 个曲包…`,
+                processed: Math.min(items.length, processed),
+                total: items.length,
+                errors: downloadFailures.map((failure) => `#${failure.beatmapset_id} ${failure.title}：${failure.message}`),
+              });
+            }
+          } finally {
+            collectionDownloadActive.current = false;
+          }
+        }
+        setNotice("正在解压曲包并生成 lazer 导入目录…");
+        updateCollectionTask({ phase: "installing", message: "正在解压曲包、回填精确 MD5 并写出 collection.db…", processed: 0, total: Math.max(1, archivePaths.length) });
+      }
+      const result = await desktopApi.exportLazerBundle(
+        directory,
+        folderIds,
+        archivePaths.length ? archivePaths : undefined,
+        options.deleteArchives,
+      );
+      if (archivePaths.length) {
+        await changed();
+      }
+      const cleanupHint = options.deleteArchives && archivePaths.length > 0
+        ? "，并已自动清理临时 .osz 曲包"
         : "";
-      setNotice(`已导出 ${result.written_folders} 个收藏夹、${result.copied_sets} 个谱面集到 ${result.directory}${missing}。打开 osu!lazer → 设置 → 常规 → 运行设置向导，下一步到「导入」并选择该文件夹，谱面会先导入，收藏夹随后合并。`);
+      const rulesetHint = rulesetEmpty
+        ? "；所选模式下没有需要补齐的谱面"
+        : "";
+      const failedHint = downloadFailures.length > 0
+        ? `；${downloadFailures.length} 个曲包下载失败`
+        : "";
+      const missing = result.missing_maps > 0
+        ? `；另有 ${result.missing_maps} 个难度本地没有文件，未随行`
+        : "";
+      const message = `已导出 ${result.written_folders} 个收藏夹、${result.copied_sets} 个谱面集到 ${result.directory}${cleanupHint}${rulesetHint}${failedHint}${missing}。打开 osu!lazer → 设置 → 常规 → 运行设置向导，下一步到“导入”并选择该文件夹，谱面会先导入，收藏夹随后合并。`;
+      setNotice(message);
+      if (taskStarted) {
+        updateCollectionTask({
+          phase: "completed",
+          message,
+          processed: 1,
+          total: 1,
+          errors: downloadFailures.map((failure) => `#${failure.beatmapset_id} ${failure.title}：${failure.message}`),
+        });
+      }
     } catch (caught) {
-      setNotice((caught as CommandError).message ?? String(caught));
-    } finally { setBusy(false); }
+      const message = (caught as CommandError).message ?? String(caught);
+      setNotice(message);
+      if (taskStarted) {
+        updateCollectionTask({ phase: "failed", message: "导出给 lazer 失败", errors: [message] });
+      }
+    } finally {
+      setBusy(false);
+    }
   };
   const completeLeave = () => { const target = pendingNavigation; setLeavePrompt(false); setPendingNavigation(null); if (target) navigate(target); };
   const saveAndLeave = async () => { if (await writeWithAutoDownload()) completeLeave(); };
@@ -405,11 +618,11 @@ export function CollectionsPage() {
 
   return <>
     <CollectionExplorer folders={collections.data?.folders ?? []} loading={collections.isLoading} failed={collections.isError} onRetry={() => void collections.refetch()} onChanged={changed} onDownload={downloadOneFolder} onNotice={setNotice} toolbar={<>
-      <Button onClick={() => setManageOpen(true)} size="sm"><FolderPlus className="size-4" />新建 / 导入</Button>
+      <Button onClick={() => setManageOpen(true)} size="sm" variant="secondary"><FolderPlus className="size-4" />新建 / 导入</Button>
       <Button disabled={busy} onClick={() => void refresh("stable")} size="sm" variant="secondary"><RefreshCw className="size-3.5" />读取 Stable</Button>
       <Button disabled={busy} onClick={() => void refresh("lazer")} size="sm" variant="secondary"><RefreshCw className="size-3.5" />读取 lazer</Button>
       <Button disabled={busy} onClick={() => setLazerExportOpen(true)} size="sm" variant="secondary"><Share2 className="size-3.5" />导出给 lazer</Button>
-      <Button loading={busy} onClick={() => void writeWithAutoDownload()} size="sm"><Save className="size-3.5" />补齐并写回 Stable</Button>
+      <Button loading={busy} onClick={() => setStableExportOpen(true)} size="sm" variant="secondary"><Save className="size-3.5" />导出给 Stable</Button>
     </>} />
     {notice ? <NotificationCard className="fixed bottom-5 left-1/2 z-[100] -translate-x-1/2" description={notice} onClose={() => setNotice(null)} title="收藏夹提示" tone="info" /> : null}
     <Dialog.Root open={manageOpen} onOpenChange={setManageOpen}><Dialog.Portal><Dialog.Overlay className="collection-dialog-overlay" /><Dialog.Content className="collection-modal"><Dialog.Title>新建与导入</Dialog.Title><Dialog.Description>创建自己的收藏夹，或导入分享码和谱面压缩包。</Dialog.Description>
@@ -419,13 +632,32 @@ export function CollectionsPage() {
       <div className="mt-5 text-xs text-slate-400">{collections.data?.sources.map((source) => <p className="mt-2" key={source.client}>{source.client}: {source.message}</p>)}</div>
       <div className="collection-modal-actions"><Dialog.Close>完成</Dialog.Close></div>
     </Dialog.Content></Dialog.Portal></Dialog.Root>
-    <ImportPreviewDialog busy={busy} onCancel={() => setPreview(null)} onConfirm={() => void confirmImport()} preview={preview} />
+    <ImportPreviewDialog
+      busy={busy}
+      importRulesets={importRulesets}
+      onCancel={() => setPreview(null)}
+      onConfirm={() => void confirmImport()}
+      onImportRulesetsChange={toggleImportRulesets}
+      preview={preview}
+    />
     {lazerExportOpen ? (
       <LazerExportDialog
         busy={busy}
         folders={collections.data?.folders ?? []}
+        importRulesets={importRulesets}
         onCancel={() => setLazerExportOpen(false)}
-        onConfirm={(folderIds) => void exportToLazer(folderIds)}
+        onConfirm={(folderIds, options) => void exportToLazer(folderIds, options)}
+        onImportRulesetsChange={toggleImportRulesets}
+      />
+    ) : null}
+    {stableExportOpen ? (
+      <StableExportDialog
+        busy={busy}
+        folders={collections.data?.folders ?? []}
+        importRulesets={importRulesets}
+        onCancel={() => setStableExportOpen(false)}
+        onConfirm={(folderIds, options) => void exportToStable(folderIds, options)}
+        onImportRulesetsChange={toggleImportRulesets}
       />
     ) : null}
     <AppDialog closeDisabled={busy} description="收藏夹修改已保存在 OPP。离开前是否写回 osu!stable？" footer={<><Button disabled={busy} onClick={stay} variant="ghost">留在此页</Button><Button disabled={busy} onClick={discardAndLeave} variant="secondary">暂不写回</Button><Button loading={busy} onClick={() => void saveAndLeave()}><Save className="size-4" />写回并离开</Button></>} onOpenChange={(open) => { if (!open && !busy) stay(); }} open={leavePrompt} size="sm" title="收藏夹尚未写回游戏"><p className="text-sm leading-6 text-slate-300">选择暂不写回只会离开当前页面，不会丢失 OPP 中的修改。</p></AppDialog>

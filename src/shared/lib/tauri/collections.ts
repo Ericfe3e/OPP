@@ -42,10 +42,11 @@ export const collectionsApi = {
 
   removeCollectionEntry: (folderId: string, entryId: string) => call<void>("remove_collection_entry", { folderId, entryId }),
 
-  writeStableCollections: () => call<CollectionWriteResult>("write_stable_collections"),
+  writeStableCollections: (options?: { rebuildOsuDb?: boolean; launchStable?: boolean }) =>
+    call<CollectionWriteResult>("write_stable_collections", options ?? {}),
 
-  exportLazerBundle: (directory: string, folderIds: string[]) =>
-    call<LazerExportResult>("export_lazer_bundle", { directory, folderIds }),
+  exportLazerBundle: (directory: string, folderIds: string[], archivePaths?: string[], deleteArchives?: boolean) =>
+    call<LazerExportResult>("export_lazer_bundle", { directory, folderIds, archivePaths, deleteArchives }),
 
   getCollectionBackupStatus: (client: OsuClient) => call<CollectionBackupStatus>("get_collection_backup_status", { client }),
 
@@ -67,8 +68,8 @@ export const collectionsApi = {
 
   cancelCollectionTask: () => call<void>("cancel_collection_task"),
 
-  installCollectionDownloads: (folderIds: string[], archivePaths: string[]) =>
-    call<CollectionInstallResult>("install_collection_downloads", { folderIds, archivePaths }),
+  installCollectionDownloads: (folderIds: string[], archivePaths: string[], deleteArchives?: boolean) =>
+    call<CollectionInstallResult>("install_collection_downloads", { folderIds, archivePaths, deleteArchives }),
 
   onCollectionTaskProgress: async (
     handler: (progress: CollectionTaskProgress) => void,

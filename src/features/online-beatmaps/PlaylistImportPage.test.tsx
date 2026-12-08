@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { render, screen, waitFor } from "@testing-library/react";
+import { fireEvent, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { Link, MemoryRouter, Route, Routes, useLocation } from "react-router-dom";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -47,6 +47,8 @@ class FakeAudio {
 }
 
 afterEach(() => {
+  // 模式选择持久化在 localStorage，清掉避免泄漏到后续用例（默认应回到全选）。
+  window.localStorage.removeItem("opp.import-rulesets");
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
 });
@@ -89,6 +91,34 @@ describe("PlaylistImportPage", () => {
     expect(document.querySelector('[data-page-guide-title="true"]')).not.toBeNull();
     expect(document.querySelector('[data-page-guide-pl-input="true"]')).not.toBeNull();
     expect(document.querySelector('[data-page-guide-pl-results="true"]')).not.toBeNull();
+  });
+
+  it("blocks middle-click autoscroll on the page without affecting left clicks", () => {
+    renderPage();
+    const page = document.querySelector(".playlist-import-page")!;
+    expect(fireEvent.mouseDown(page, { button: 1 })).toBe(false);
+    expect(fireEvent.mouseDown(page, { button: 0 })).toBe(true);
+  });
+
+  it("disables writing and hints when every import ruleset is deselected", async () => {
+    const add = vi.spyOn(desktopApi, "addCollectionEntries").mockResolvedValue(undefined);
+    const user = await openWithPlaylist([duplicity]);
+    await screen.findByText(/已匹配/);
+    expect((screen.getByRole("button", { name: /加入收藏夹/ }) as HTMLButtonElement).disabled).toBe(false);
+
+    // 默认四项全选；逐个取消后写入被禁用并给出提示，而不是静默写入空集合。
+    for (const label of ["osu!", "taiko", "catch", "mania"]) {
+      await user.click(screen.getByRole("button", { name: label }));
+    }
+    expect(screen.getByText("请至少选择一种模式")).toBeTruthy();
+    expect((screen.getByRole("button", { name: /加入收藏夹/ }) as HTMLButtonElement).disabled).toBe(true);
+    await user.click(screen.getByRole("button", { name: /加入收藏夹/ }));
+    expect(add).not.toHaveBeenCalled();
+
+    // 恢复「osu!」后写入恢复可用（测试歌单是 osu 难度；localStorage 存 Ruleset 值）。
+    await user.click(screen.getByRole("button", { name: "osu!" }));
+    expect((screen.getByRole("button", { name: /加入收藏夹/ }) as HTMLButtonElement).disabled).toBe(false);
+    expect(JSON.parse(window.localStorage.getItem("opp.import-rulesets") ?? "[]")).toEqual(["osu"]);
   });
 
   it("writes the confirmed difficulties straight into the chosen collection", async () => {
@@ -388,5 +418,125 @@ describe("PlaylistImportPage", () => {
     expect(submit.disabled).toBe(true);
     await user.click(submit);
     expect(add).not.toHaveBeenCalled();
+  });
+
+  it("hides duplicate playlist title in meta when input is collapsed (P3)", async () => {
+    vi.spyOn(desktopApi, "fetchNeteasePlaylist").mockResolvedValue({
+      playlist_id: "17694522788",
+      name: "超时空辉夜姬 OST",
+      cover_url: null,
+      total: 1,
+      unavailable_count: 0,
+      tracks: [{ song_id: 1, title: "Duplicity Shade", artist: "Sennzai", album: "", duration_ms: 200_000 }],
+    });
+    vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockResolvedValue({ beatmapsets: [duplicity] });
+    const user = userEvent.setup();
+    renderPage();
+    await user.type(screen.getByLabelText("歌单链接或曲目列表"), "https://music.163.com/playlist?id=17694522788");
+    await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
+    await screen.findByText(/已匹配/);
+
+    // 折叠态下歌单名只出现在顶部折叠摘要中，不再与下方 .pl-meta 重复显示。
+    expect(screen.getAllByText(/超时空辉夜姬 OST/)).toHaveLength(1);
+  });
+
+  it("shows confirmation placeholder on uncertain rows and switches to skip label once chosen (P4)", async () => {
+    const looseCandidate: OnlineBeatmapset = {
+      ...duplicity,
+      id: 99,
+      title: "Completely Unrelated Song",
+      artist: "Someone Else",
+    };
+    const user = await openWithPlaylist([looseCandidate]);
+    await screen.findByText(/有候选但分数不足/);
+
+    const picker = screen.getByLabelText("为“Duplicity Shade”换选谱面") as HTMLSelectElement;
+    expect(picker.options[0].textContent).toBe("待确认（点击选择或收下待定）");
+
+    await user.selectOptions(picker, "99");
+    expect(picker.options[0].textContent).toBe("不收录");
+  });
+
+  it("prefills new collection name with the fetched playlist title and passes auto-download state when checked", async () => {
+    function LocationProbe() {
+      const location = useLocation();
+      return (
+        <span data-testid="location-state">
+          {location.pathname}:{JSON.stringify(location.state ?? null)}
+        </span>
+      );
+    }
+    vi.spyOn(desktopApi, "fetchNeteasePlaylist").mockResolvedValue({
+      playlist_id: "8671635818",
+      name: "OWC Tiebreaker 合集",
+      cover_url: null,
+      total: 1,
+      unavailable_count: 0,
+      tracks: [{ song_id: 1, title: "Duplicity Shade", artist: "Sennzai", album: "", duration_ms: 200_000 }],
+    });
+    vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockResolvedValue({ beatmapsets: [duplicity] });
+    const create = vi.spyOn(desktopApi, "createCollection").mockResolvedValue({ id: "pl-new" } as never);
+    const add = vi.spyOn(desktopApi, "addCollectionEntries").mockResolvedValue(undefined);
+    vi.spyOn(desktopApi, "listCollectionSummaries").mockResolvedValue({ folders: [], sources: [] });
+
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    const user = userEvent.setup();
+    render(
+      <QueryClientProvider client={client}>
+        <ModeProvider>
+          <MemoryRouter initialEntries={["/playlist-import"]}>
+            <LocationProbe />
+            <PlaylistImportPage />
+          </MemoryRouter>
+        </ModeProvider>
+      </QueryClientProvider>,
+    );
+
+    await user.type(screen.getByLabelText("歌单链接或曲目列表"), "https://music.163.com/playlist?id=8671635818");
+    await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
+    await screen.findByText(/已匹配/);
+
+    // 没有可写收藏夹时自动切到新建收藏夹，输入框直接带出网易云歌单原名。
+    const nameInput = screen.getByLabelText("新收藏夹名称") as HTMLInputElement;
+    expect(nameInput.value).toBe("OWC Tiebreaker 合集");
+
+    await user.click(screen.getByRole("checkbox", { name: /写入后立即补齐谱面/ }));
+    await user.click(screen.getByRole("button", { name: /加入收藏夹/ }));
+
+    expect(create).toHaveBeenCalledWith("OWC Tiebreaker 合集", "");
+    expect(add).toHaveBeenCalledWith("pl-new", expect.any(Array));
+    await waitFor(() =>
+      expect(screen.getByTestId("location-state").textContent).toBe('/collections:{"autoDownloadFolderId":"pl-new"}'),
+    );
+  });
+
+  it("defaults to Ranked + Loved, allows switching status scope, caches duplicate queries, and retries transient 429", async () => {
+    let calls = 0;
+    const search = vi.spyOn(desktopApi, "searchOnlineBeatmapsets").mockImplementation(async () => {
+      calls += 1;
+      if (calls === 1) throw new Error("429 Too Many Requests");
+      return { beatmapsets: [{ ...duplicity, status: "loved" }] };
+    });
+    const user = userEvent.setup();
+    renderPage();
+
+    // 默认选中 Ranked + Loved，宽松关键词兜底默认关闭。
+    expect(screen.getByRole("button", { name: "Ranked + Loved" }).getAttribute("aria-pressed")).toBe("true");
+    expect((screen.getByRole("checkbox", { name: /宽松关键词兜底/ }) as HTMLInputElement).checked).toBe(false);
+
+    // 粘贴两行完全相同的歌，验证单次 429 退避重试当前级且第二行直接命中会话缓存不再重复请求。
+    await user.type(
+      screen.getByLabelText("歌单链接或曲目列表"),
+      "Duplicity Shade - Sennzai\nDuplicity Shade - Sennzai",
+    );
+    await user.click(screen.getByRole("button", { name: /解析并匹配/ }));
+
+    await waitFor(() => expect(screen.getAllByText(/已匹配/)).toHaveLength(2));
+    // 第 1 次 429 + 第 2 次重试成功，第二行复用缓存 -> 总调用次数应为 2。
+    expect(search).toHaveBeenCalledTimes(2);
+    expect(search).toHaveBeenCalledWith(expect.objectContaining({
+      status: "leaderboard",
+      ruleset: null,
+    }));
   });
 });

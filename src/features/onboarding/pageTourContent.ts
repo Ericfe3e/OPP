@@ -33,12 +33,12 @@ const copies: Record<string, PageGuideCopy> = {
   "/playlist-import": {
     id: "playlist-import",
     title: "歌单导入",
-    summary: "把网易云歌单或手打的曲目列表逐首匹配到 osu! 谱面，确认后一键写入收藏夹。",
+    summary: "把网易云歌单或曲目列表逐首匹配到 osu! 谱面，确认难度和模式后一键写入收藏夹。",
     modules: [
-      { title: "粘贴歌单", purpose: "识别到网易云歌单链接时自动读取整张歌单；否则按「歌名 - 歌手」逐行解析。长歌单中途被限流会暂停并保留已完成结果。", example: "粘贴 https://music.163.com/playlist?id=8671635818，或每行写一首 OOPARTS - かめりあ。", target: '[data-page-guide-pl-input="true"]' },
-      { title: "解析并匹配", purpose: "点击按钮后逐首在 osu! 检索候选，进度与请求数显示在下方；被限流或断网打断后可点「继续导入」接着搜。", example: "粘贴 50 首的歌单后点击按钮，等待状态从「搜索中」变为筛选条出现。", targetText: "解析并匹配" },
-      { title: "逐行确认与筛选", purpose: "结果按状态筛选，可逐行换选、试听、排除；用星级范围或预设 chip（如 4–6★）限定收藏的难度，「待定」可批量收下。", example: "点「未找到」检查漏网曲目，再用 4–6★ 只收中段难度。", target: '[data-page-guide-pl-results="true"]' },
-      { title: "写入收藏夹", purpose: "选择目标收藏夹（或现场新建）后直接写入，成功后自动跳转收藏夹页确认结果。", example: "保持默认收藏夹，点击「加入收藏夹」后页面跳到收藏夹列表。", targetText: "加入收藏夹" },
+      { title: "粘贴歌单", purpose: "识别到网易云歌单链接时自动读取整张歌单；否则按“歌名 - 歌手”逐行解析。歌单较长时若触发限流会自动暂停并保留已完成结果。", example: "粘贴 https://music.163.com/playlist?id=8671635818，或每行写一首 OOPARTS - かめりあ。", target: '[data-page-guide-pl-input="true"]' },
+      { title: "解析并匹配", purpose: "点击按钮后逐首在 osu! 检索候选，进度与请求数显示在下方；被限流或断网打断后可点击“继续导入”接着搜索。", example: "粘贴 50 首的歌单后点击“解析并匹配”，等待状态从“搜索中”变为筛选条出现。", targetText: "解析并匹配" },
+      { title: "逐行确认与筛选", purpose: "结果按状态筛选，可逐行换选、试听、排除；用星级范围或星级预设（如 4–6★）限定收藏难度，“待定”曲目可一键批量收下。", example: "点击“未找到”检查漏网曲目，再用 4–6★ 只保留中段难度。", target: '[data-page-guide-pl-results="true"]' },
+      { title: "写入收藏夹", purpose: "在底部勾选写入模式、选择目标收藏夹（或现场新建），按需勾选“写入后立即补齐谱面”后直接写入，完成后自动跳转收藏夹页。", example: "保持默认收藏夹或新建歌单同名收藏夹，点击“加入收藏夹”即可跳转确认结果。", targetText: "加入收藏夹" },
     ],
   },
   "/beatmaphub": {
@@ -68,12 +68,12 @@ const copies: Record<string, PageGuideCopy> = {
   "/collections": {
     id: "collections",
     title: "谱面收藏夹",
-    summary: "这个页面统一管理 Stable 收藏夹、Lazer 只读收藏和 OPP 分享图包。",
+    summary: "这个页面统一管理 Stable 收藏夹、Lazer 只读收藏和 OPP 分享图包，并支持一键导出到 Stable 或 Lazer。",
     modules: [
-      { title: "收藏夹内容", purpose: "左侧每个收藏夹模块展示谱面条目、解析状态和待写回状态，并提供导出、补全下载和删除操作。", example: "在某个收藏夹中移除一个难度，确认出现“待写回”后，再使用顶部“写回游戏”。", target: '[data-page-guide-content="true"]' },
-      { title: "新建收藏夹", purpose: "创建一个新的 OPP/Stable 可写收藏夹，之后可从在线、本地或相似谱面页添加难度。", example: "输入“本周练习”，点击创建，再去本地谱面页把目标难度加入其中。", targetText: "新建收藏夹" },
-      { title: "导入分享码", purpose: "解析其他用户提供的 OPPC2 分享码，预览后导入为新的收藏夹。", example: "粘贴以 OPPC2. 开头的分享码，点击解析，核对谱面数量后确认导入。", targetText: "导入分享码" },
-      { title: "游戏来源", purpose: "说明 Stable/Lazer 收藏数据是否可用、是否只读，帮助判断修改能否写回。", example: "看到 Stable 可写、Lazer 只读时，只对 Stable 收藏夹执行删除或写回。", targetText: "游戏来源" },
+      { title: "收藏夹内容", purpose: "左侧每个收藏夹展示谱面条目、本地解析状态和待写回标记，并支持分享、筛选、备注编辑与删除操作。", example: "展开任意收藏夹核对缺失数，整理完成后使用顶部导出按钮同步到游戏。", target: '[data-page-guide-content="true"]' },
+      { title: "新建与导入", purpose: "点击“新建 / 导入”可创建新的收藏夹，或解析 OPPC2 分享码与本地 .osz / .zip 压缩包。", example: "点击“新建 / 导入”，输入名称创建练习收藏夹，或粘贴 OPPC2. 分享码预览后导入。", targetText: "新建 / 导入" },
+      { title: "导出给 lazer", purpose: "选择要导出的收藏夹与补齐模式，自动下载缺失谱面、清理临时 .osz 曲包，并打包成 Lazer 设置向导可直接导入的目录。", example: "点击“导出给 lazer”，勾选收藏夹并选择导出目录，随后在 Lazer 设置向导中选择该目录。", targetText: "导出给 lazer" },
+      { title: "导出给 Stable", purpose: "选择要导出的收藏夹与模式后一键补齐缺失谱面、清理临时 .osz、备份重建 osu!.db、写回 collection.db 并启动游戏。", example: "关闭 osu!stable 后点击“导出给 Stable”，勾选目标收藏夹并确认即可自动完成入库。", targetText: "导出给 Stable" },
     ],
   },
   "/online/similar": {

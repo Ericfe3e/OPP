@@ -16,19 +16,20 @@ use sha2::{Digest, Sha256};
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
 
-use super::lazer;
 use super::{CollectionBackupStatus, CollectionWriteResult, LazerExportResult};
 use super::{
     CollectionCandidate, CollectionEntry, CollectionFolder, CollectionSnapshot, CollectionSource,
     CollectionSourceStatus, CollectionSyncStatus, service::CollectionService,
     task::ensure_collection_task_active,
 };
+use super::{downloads, lazer};
 use crate::{
     error::{CommandError, CommandResult},
     features::{
         game_session::get_game_status,
         local_analysis::{LocalBeatmapSummary, LocalClient},
     },
+    infrastructure::logging::global as logger_global,
     state::AppState,
 };
 
@@ -675,13 +676,37 @@ pub async fn remove_collection_entry(
     .await?
 }
 
+/// 安全备份并移走 `<stable_root>/osu!.db`（备份为 `osu!.db.opp-bak`），
+/// 迫使 osu!stable 下次启动时执行一次完整全量 `Songs/` 重建扫描，避免程序直接解压的
+/// 新曲包目录出现「扫入 folderCount 但不入 beatmapCount 导致收藏夹判空」（缺陷 B）。
+/// 仅在本次确有新曲包解压进 `Songs/` 且游戏未运行时调用；不影响分数库 `scores.db`。
+pub(super) fn stage_osu_db_for_rebuild(stable_root: &Path) -> CommandResult<bool> {
+    let db_path = stable_root.join("osu!.db");
+    if !db_path.is_file() {
+        return Ok(false);
+    }
+    let backup_path = stable_root.join("osu!.db.opp-bak");
+    if backup_path.exists() {
+        fs::remove_file(&backup_path)?;
+    }
+    fs::rename(&db_path, &backup_path)?;
+    Ok(true)
+}
+
 /// Tauri 命令：把参与 stable 同步的收藏夹写回 `collection.db`。
 /// 前置校验：游戏运行中拒绝；磁盘指纹与内存指纹不一致（外部已修改）时要求先刷新。
 /// 落盘流程：写临时文件 → 旧库改名 `.db.bak` → 原子替换，任一步失败回滚备份。
+/// 可选参数：
+/// - `rebuild_osu_db`：本次新解压曲包进 `Songs/` 后置为 `true`，备份移走 `osu!.db` 触发全量入库；
+/// - `launch_stable`：写回完成后自动启动 osu!stable 完成入库与加载。
 #[tauri::command(async)]
 pub fn write_stable_collections(
+    rebuild_osu_db: Option<bool>,
+    launch_stable: Option<bool>,
     state: State<'_, AppState>,
 ) -> CommandResult<CollectionWriteResult> {
+    let mut span =
+        logger_global().map(|logger| logger.operation("collections", "write_stable_collections"));
     ensure_collection_task_active(&state)?;
     if get_game_status(state.clone())?
         .clients
@@ -694,7 +719,8 @@ pub fn write_stable_collections(
         ));
     }
     let path = stable_path(&state)?;
-    state.collections.update(|file| {
+    let stable_root = path.parent().map(Path::to_path_buf);
+    let result = state.collections.update(|file| {
         let current = if path.is_file() {
             file_fingerprint(&path)?
         } else {
@@ -738,7 +764,45 @@ pub fn write_stable_collections(
             skipped_entries,
             backup_path: backup.map(|value| value.display().to_string()),
         })
-    })
+    })?;
+
+    let mut rebuilt = false;
+    if rebuild_osu_db.unwrap_or(false)
+        && let Some(root) = stable_root.as_deref()
+    {
+        rebuilt = stage_osu_db_for_rebuild(root)?;
+    }
+
+    let mut launched = false;
+    if launch_stable.unwrap_or(false)
+        && let Some(root) = stable_root.as_deref()
+        && let Some(exe) =
+            crate::features::game_session::executable(LocalClient::Stable, &root.to_string_lossy())
+    {
+        let mut command = std::process::Command::new(&exe);
+        command.current_dir(root);
+        match command.spawn() {
+            Ok(_) => launched = true,
+            Err(error) => {
+                if let Some(ref s) = span {
+                    s.warn(
+                        format!("写回成功但自动启动 osu!stable 失败：{error}"),
+                        Some(serde_json::json!({ "executable": exe.display().to_string() })),
+                    );
+                }
+            }
+        }
+    }
+
+    if let Some(ref mut s) = span {
+        s.finish_ok(Some(serde_json::json!({
+            "written_folders": result.written_folders,
+            "skipped_entries": result.skipped_entries,
+            "rebuilt_osu_db": rebuilt,
+            "launched_stable": launched,
+        })));
+    }
+    Ok(result)
 }
 
 /// 写出 lazer 设置导向需要的三个文件：`collection.db` 与两个空 cfg。
@@ -752,13 +816,20 @@ pub(super) fn write_lazer_import_files(db: &StableDb, target: &Path) -> CommandR
     Ok(())
 }
 
-/// 校验并归一化导出目录：命令层唯一的前置条件，空值直接拒绝。
+/// 校验并归一化导出目录：空值或真实 osu! 游戏安装目录均直接拒绝，防止覆盖游戏本体数据。
 pub(super) fn resolve_lazer_export_dir(directory: &str) -> CommandResult<PathBuf> {
     let trimmed = directory.trim();
     if trimmed.is_empty() {
         return Err(CommandError::new("INVALID_DIRECTORY", "请选择一个导出目录"));
     }
-    Ok(PathBuf::from(trimmed))
+    let path = PathBuf::from(trimmed);
+    if path.join("osu!.exe").is_file() || path.join("client.realm").is_file() {
+        return Err(CommandError::new(
+            "INVALID_DIRECTORY",
+            "请不要直接选择 osu! 安装目录作为导出目录，请新建或选择一个空文件夹。",
+        ));
+    }
+    Ok(path)
 }
 
 /// 只保留 `folder_ids` 指定的收藏夹，构造待导出的 `StableDb` 并取出全部校验和。
@@ -805,19 +876,45 @@ pub(super) fn copy_directory(source: &Path, target: &Path) -> CommandResult<()> 
 /// 会先导入 `Songs` 里的谱面、再按名称合并 `collection.db`，所以用户只需走一次
 /// 设置向导，不需要为谱面单独操作。
 ///
-/// 谱面来源是 OPP 本地索引里按 MD5 命中的文件：复制其所在谱面集目录（含音频、
-/// 背景与视频），保证 lazer 导入后能直接游玩。索引里查不到的不复制，计入
-/// `missing_maps` 由界面提示。
+/// 谱面来源支持两路汇合：
+/// 1. 本次导出前刚下载的 `.osz` 曲包（`archive_paths`）：校验后直接解压进 `<导出目录>/Songs/`，
+///    同时把 `.osu` 的精确 MD5 回填到所选收藏夹（不依赖本地安装 osu!stable）；
+/// 2. OPP 本地索引里按 MD5 命中的已有谱面：整目录复制进 `<导出目录>/Songs/`。
+/// 两路都找不到的难度计入 `missing_maps` 由界面提示。
 #[tauri::command]
 pub async fn export_lazer_bundle(
     directory: String,
     folder_ids: Vec<String>,
+    archive_paths: Option<Vec<String>>,
+    delete_archives: Option<bool>,
     app: AppHandle,
 ) -> CommandResult<LazerExportResult> {
     crate::infrastructure::tasks::blocking_io("export_lazer_bundle", move || {
+        let mut span =
+            logger_global().map(|logger| logger.operation("collections", "export_lazer_bundle"));
         let target = resolve_lazer_export_dir(&directory)?;
         fs::create_dir_all(&target)?;
+        let songs_root = target.join("Songs");
         let state = app.state::<AppState>();
+
+        let archives = archive_paths.unwrap_or_default();
+        let should_delete = delete_archives.unwrap_or(true);
+        let extracted =
+            downloads::extract_archives_for_bundle(&songs_root, &archives, should_delete)?;
+        if !extracted.downloaded.is_empty() || !extracted.legacy_maps.is_empty() {
+            let selected = folder_ids.iter().cloned().collect::<HashSet<_>>();
+            state.collections.update(|file| {
+                downloads::apply_downloaded_maps(
+                    file,
+                    &selected,
+                    &extracted.downloaded,
+                    &extracted.legacy_maps,
+                    false,
+                );
+                Ok(())
+            })?;
+        }
+
         let (db, skipped_entries, checksums) = {
             let file = state
                 .collections
@@ -828,10 +925,22 @@ pub async fn export_lazer_bundle(
         };
         write_lazer_import_files(&db, &target)?;
 
-        let paths = state
-            .local_analysis
-            .beatmap_paths_by_md5(LocalClient::Stable, &checksums)?;
-        let missing_maps = checksums.len().saturating_sub(paths.len());
+        // 已经随 archive_paths 解压进导出目录的难度无需再从本地索引复制；
+        // 未配置 Stable 索引的纯 lazer 用户查本地索引失败时退回空表，不阻断导出。
+        let remaining_checksums = checksums
+            .iter()
+            .filter(|checksum| !extracted.extracted_checksums.contains(checksum.as_str()))
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let paths = if remaining_checksums.is_empty() {
+            std::collections::BTreeMap::new()
+        } else {
+            state
+                .local_analysis
+                .beatmap_paths_by_md5(LocalClient::Stable, &remaining_checksums)
+                .unwrap_or_default()
+        };
+        let missing_maps = remaining_checksums.len().saturating_sub(paths.len());
         // 同一谱面集的所有难度共用一个目录，按父目录去重后整目录复制。
         let mut sets = BTreeSet::<PathBuf>::new();
         for path in paths.values() {
@@ -839,8 +948,7 @@ pub async fn export_lazer_bundle(
                 sets.insert(parent.to_path_buf());
             }
         }
-        let songs_root = target.join("Songs");
-        let mut copied_sets = 0usize;
+        let mut copied_sets = extracted.extracted_sets;
         for source in &sets {
             let Some(name) = source.file_name() else {
                 continue;
@@ -850,13 +958,24 @@ pub async fn export_lazer_bundle(
                 copied_sets += 1;
             }
         }
-        Ok(LazerExportResult {
+        let result = LazerExportResult {
             written_folders: db.folders.len(),
             skipped_entries,
             copied_sets,
             missing_maps,
             directory: target.display().to_string(),
-        })
+        };
+        if let Some(ref mut s) = span {
+            s.finish_ok(Some(serde_json::json!({
+                "written_folders": result.written_folders,
+                "copied_sets": result.copied_sets,
+                "extracted_sets": extracted.extracted_sets,
+                "deleted_archives": extracted.deleted_archives,
+                "missing_maps": result.missing_maps,
+                "skipped_entries": result.skipped_entries,
+            })));
+        }
+        Ok(result)
     })
     .await?
 }

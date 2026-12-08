@@ -1,9 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent as ReactPointerEvent } from "react";
 import { useNavigate } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { AlertTriangle, ExternalLink, Headphones, ListMusic, Loader2, Pause, Play, RotateCcw, SearchX, SkipForward, Undo2, X } from "lucide-react";
+import { AlertTriangle, Check, ExternalLink, Headphones, ListMusic, Loader2, Pause, Play, RotateCcw, SearchX, SkipForward, Undo2, X } from "lucide-react";
 import { useMode } from "../../app/ModeContext";
 import { PageHeader } from "../../shared/components/PageHeader";
+import { Button, Input } from "../../shared/components/ui";
+import { ImportRulesetPicker } from "../collections/ImportRulesetPicker";
+import { filterEntriesByRuleset, readImportRulesets, writeImportRulesets } from "../collections/importRuleset";
 import { desktopApi } from "../../shared/lib/tauri";
 import { usePlaylistImportSession, type PlaylistImportSession } from "./PlaylistImportContext";
 import { errorMessage } from "../../shared/lib/format";
@@ -18,6 +21,7 @@ import { useSettings } from "../settings/api";
 import { normalizePreviewUrl } from "./filters";
 import { useAudioPreview } from "./useAudioPreview";
 import { usePlaylistImport } from "./usePlaylistImport";
+import type { PlaylistStatusScope } from "./playlistModel";
 import {
   ALL_DIFFICULTIES,
   FULL_STAR_RANGE,
@@ -247,11 +251,11 @@ function ReviewRow({ row, playing, onChange, onSkip, onRetry, onPreview, onOpenS
     </div>
     <div className="pl-actions">
       {row.candidates.length ? <select
-        aria-label={`为「${row.entry.title}」换选谱面`}
+        aria-label={`为“${row.entry.title}”换选谱面`}
         value={selected?.id ?? ""}
         onChange={(event) => onChange(event.target.value ? Number(event.target.value) : null)}
       >
-        <option value="">不收录</option>
+        <option value="">{row.status === "uncertain" ? "待确认（点击选择或收下待定）" : "不收录"}</option>
         {row.candidates.map((candidate) => <option key={candidate.beatmapset.id} value={candidate.beatmapset.id}>
           {setTitle(candidate.beatmapset)} — {candidate.beatmapset.creator}（{scorePercent(candidate.score)}）
         </option>)}
@@ -282,16 +286,53 @@ type PlaylistImporter = ReturnType<typeof usePlaylistImport>;
  * 状态（`importer` 与输入框文本）由路由外层的 `PlaylistImportProvider` 持有：
  * 页面随路由切换卸载时，匹配进度与已确认的结果都不丢（E2E 实测过的痛点）。
  */
+const STATUS_SCOPE_OPTIONS: Array<{ value: PlaylistStatusScope; label: string; title: string }> = [
+  { value: "ranked", label: "仅 Ranked", title: "仅搜索已上架计分谱面（Ranked / Approved）" },
+  { value: "leaderboard", label: "Ranked + Loved", title: "搜索拥有排行榜的谱面（Ranked / Approved / Loved / Qualified）" },
+  { value: "any", label: "全部状态", title: "包含 Pending、WIP、Graveyard 在内的全部状态谱面" },
+];
+
+const STATUS_SCOPE_LABEL: Record<PlaylistStatusScope, string> = {
+  ranked: "仅 Ranked",
+  leaderboard: "Ranked + Loved",
+  any: "全部状态",
+};
+
 function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDone }: {
   ruleset: Ruleset;
   importer: PlaylistImporter;
   input: string;
   onInputChange: (value: string) => void;
-  onDone: () => void;
+  onDone: (folderId: string, autoDownload: boolean) => void;
 }) {
-  const { rows, setRows, phase, playlistName, declaredTotal, unavailableCount, error, setError, requestCount, cooldownLeft, start, retryRow, resume, cancel, reset } = importer;
+  const {
+    rows,
+    setRows,
+    phase,
+    playlistName,
+    declaredTotal,
+    unavailableCount,
+    error,
+    setError,
+    requestCount,
+    cooldownLeft,
+    statusScope,
+    setStatusScope,
+    allowFreeTextFallback,
+    setAllowFreeTextFallback,
+    start,
+    retryRow,
+    resume,
+    cancel,
+    reset,
+  } = importer;
   const [filter, setFilter] = useState<PlaylistRowFilter>("all");
   const [scope, setScope] = useState<DifficultyScope>(ALL_DIFFICULTIES);
+  // 写入范围的模式筛选：与全局浏览模式（ModeContext）无关，持久化在独立 key。
+  // 搜索时联动：单选模式按该模式检索，多选或全选时不锁单模式，写入时再按所选模式筛选难度。
+  const [importRulesets, setImportRulesets] = useState<Ruleset[]>(readImportRulesets);
+  const toggleImportRulesets = (next: Ruleset[]) => { setImportRulesets(next); writeImportRulesets(next); };
+  const searchRuleset: Ruleset | null = importRulesets.length === 1 ? importRulesets[0] : null;
   // 匹配出结果后把输入区折叠成一行摘要，垂直空间让给结果列表；「重新解析」可再展开。
   const [inputExpanded, setInputExpanded] = useState(false);
   const inputCollapsed = rows.length > 0 && !inputExpanded;
@@ -304,6 +345,9 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
   // 全部难度与按范围筛过的都要算：差值就是「被星级条件挡掉的难度数」，需要如实告诉用户。
   const allCandidates = toCollectionCandidates(rows, ruleset);
   const candidates = toCollectionCandidates(rows, ruleset, scope);
+  // 模式范围再筛一道：只把所选模式（+无法判定的老数据）的难度写入收藏夹。
+  const writableCandidates = filterEntriesByRuleset(candidates, importRulesets);
+  const modeExcluded = candidates.length - writableCandidates.length;
   const pending = pendingCandidateRows(rows);
   const excluded = allCandidates.length - candidates.length;
   const visible = filterRows(rows, filter);
@@ -365,10 +409,13 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
     [foldersQuery.data],
   );
   const [folderChoice, setFolderChoice] = useState<string | null>(null);
-  const [newFolderName, setNewFolderName] = useState("");
+  // `null` 表示用户未手动改写过新收藏夹名，选择「新建收藏夹」时默认带入解析出的歌单名（零 effect 派生）。
+  const [newFolderName, setNewFolderName] = useState<string | null>(null);
+  const [autoDownloadAfterWrite, setAutoDownloadAfterWrite] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   // 默认落到第一个可写收藏夹，与「加入收藏夹」对话框的原行为一致。
   const targetFolderId = folderChoice ?? writableFolders[0]?.id ?? "";
+  const effectiveNewFolderName = newFolderName ?? playlistName ?? "";
 
   /**
    * 直接写入收藏夹，不再弹「加入收藏夹」对话框。
@@ -378,26 +425,26 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
    * 二次确认，等于让用户把刚确认过的东西再确认一遍。
    */
   const submit = async () => {
-    if (!candidates.length || submitting || busy) return;
+    if (!writableCandidates.length || submitting || busy) return;
     setSubmitting(true);
     setError(null);
     try {
       let target = targetFolderId;
       if (!target) {
-        const name = newFolderName.trim();
+        const name = effectiveNewFolderName.trim();
         if (!name) {
           setError("请选择目标收藏夹，或填写新收藏夹名称。");
           return;
         }
         target = (await desktopApi.createCollection(name, "")).id;
       }
-      await desktopApi.addCollectionEntries(target, candidates);
+      await desktopApi.addCollectionEntries(target, writableCandidates);
       await Promise.all([
         queryClient.invalidateQueries({ queryKey: collectionSummariesKey }),
         queryClient.invalidateQueries({ queryKey: collectionEntriesKey(target) }),
         queryClient.invalidateQueries({ queryKey: collectionsQueryKey, exact: true }),
       ]);
-      onDone();
+      onDone(target, autoDownloadAfterWrite);
     } catch (caught) {
       setError(errorMessage(caught));
     } finally {
@@ -408,36 +455,90 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
   return <>
     <div className="pl-input" data-page-guide-pl-input="true" data-collapsed={inputCollapsed || undefined}>
       {inputCollapsed ? <div className="pl-input-collapsed">
-        <span>{playlistName ?? "粘贴的曲目列表"} · {declaredTotal ?? rows.length} 首</span>
-        <button onClick={() => setInputExpanded(true)}>重新解析</button>
+        <span>{playlistName ?? "粘贴的曲目列表"} · {declaredTotal ?? rows.length} 首 · {STATUS_SCOPE_LABEL[statusScope]}</span>
+        <Button onClick={() => setInputExpanded(true)} size="sm" type="button" variant="secondary">重新解析</Button>
       </div> : <>
         <label htmlFor="playlist-import-input">歌单链接或曲目列表</label>
         <textarea
+          className="opp-input"
           id="playlist-import-input"
           value={input}
           disabled={busy}
           onChange={(event) => onInputChange(event.target.value)}
-          placeholder={"粘贴网易云歌单链接，例如 https://music.163.com/playlist?id=8671635818\n或直接粘贴歌词单，每行一首：\nOOPARTS - かめりあ\nDuplicity Shade - Sennzai / HyuN"}
+          placeholder={"粘贴网易云歌单链接，例如 https://music.163.com/playlist?id=8671635818\n或直接粘贴曲目列表，每行一首：\nOOPARTS - かめりあ\nDuplicity Shade - Sennzai / HyuN"}
           rows={4}
         />
+        <div className="pl-search-options">
+          <span className="pl-search-caption">收录状态</span>
+          <div aria-label="收录状态范围" className="pl-status-scope" role="group">
+            {STATUS_SCOPE_OPTIONS.map((option) => {
+              const active = statusScope === option.value;
+              return (
+                <button
+                  aria-pressed={active}
+                  data-active={active || undefined}
+                  disabled={busy}
+                  key={option.value}
+                  onClick={() => setStatusScope(option.value)}
+                  title={option.title}
+                  type="button"
+                >
+                  {active ? <Check aria-hidden="true" className="pl-status-check" strokeWidth={2.6} /> : null}
+                  <span>{option.label}</span>
+                </button>
+              );
+            })}
+          </div>
+          <label className="pl-fallback-toggle" title="仅当精准字段与别名搜索全部无结果时，再追加一次不带引号的宽松关键词搜索（默认关闭）">
+            <input
+              checked={allowFreeTextFallback}
+              disabled={busy}
+              onChange={(event) => setAllowFreeTextFallback(event.target.checked)}
+              type="checkbox"
+            />
+            宽松关键词兜底
+          </label>
+        </div>
         <div className="pl-input-actions">
-          <small>识别到歌单链接时自动读取整张歌单；否则按「歌名 - 歌手」逐行解析。歌单很长时中途可能被接口限流，面板会暂停并保留已完成的匹配，点「继续导入」就能接着往下搜。</small>
-          <button className="is-primary" disabled={busy || !input.trim()} onClick={() => { setInputExpanded(false); void start(input); }}>
-            <ListMusic />{busy ? "处理中…" : "解析并匹配"}
-          </button>
+          <small>识别到歌单链接时自动读取整张歌单；否则按“歌名 - 歌手”逐行解析。歌单较长时中途可能触发接口限流，页面会暂停并保留已完成的匹配，点击“继续导入”即可接着搜索。</small>
+          <Button
+            disabled={busy || !input.trim()}
+            loading={busy}
+            onClick={() => {
+              setInputExpanded(false);
+              setNewFolderName(null);
+              void start(input, { searchRuleset, statusScope, allowFreeTextFallback });
+            }}
+            size="sm"
+            type="button"
+            variant="primary"
+          >
+            {!busy ? <ListMusic className="size-4" /> : null}
+            {busy ? "处理中…" : "解析并匹配"}
+          </Button>
         </div>
       </>}
     </div>
 
-    {error ? <p className="online-notice" role="alert">{error}<button onClick={() => setError(null)}>知道了</button></p> : null}
+    {error ? <p className="online-notice" role="alert">{error}<Button onClick={() => setError(null)} size="sm" type="button" variant="ghost">知道了</Button></p> : null}
 
-    {playlistName || rows.length ? <div className="pl-meta">
-      <span>{playlistName ?? "粘贴的曲目列表"} · 共 {declaredTotal ?? rows.length} 首{unavailableCount ? ` · ${unavailableCount} 首因下架等原因未能读取` : ""}</span>
-      <span className="pl-meta-right">
-        {requestCount ? <span title={`osu! 接口限流约 ${OSU_RATE_LIMIT_PER_MINUTE} 次/分钟；被限流会暂停核对，已完成的匹配保留，稍后点「继续导入」可接着搜。`}>已请求 {requestCount} 次</span> : null}
-        {phase === "searching" ? <span role="status">搜索中 {progress.done}/{progress.total}<progress max={progress.total || 1} value={progress.done} /></span> : null}
-      </span>
-    </div> : null}
+    {/* 折叠态下顶部摘要已展示歌单名与总曲数，这里不再重复显示，只保留下架提示、请求计数与实时进度（修复 P3）。 */}
+    {(() => {
+      const showTitle = !inputCollapsed && (Boolean(playlistName) || rows.length > 0);
+      const hasLeft = showTitle || unavailableCount > 0;
+      const hasRight = requestCount > 0 || phase === "searching";
+      if (!hasLeft && !hasRight) return null;
+      return <div className="pl-meta">
+        <span>
+          {showTitle ? `${playlistName ?? "粘贴的曲目列表"} · 共 ${declaredTotal ?? rows.length} 首` : null}
+          {unavailableCount ? `${showTitle ? " · " : ""}${unavailableCount} 首因下架等原因未能读取` : null}
+        </span>
+        <span className="pl-meta-right">
+          {requestCount ? <span title={`osu! 接口限流约 ${OSU_RATE_LIMIT_PER_MINUTE} 次/分钟；触发限流时会自动暂停并保留已完成结果，稍后点击“继续导入”即可接着搜索。`}>已请求 {requestCount} 次</span> : null}
+          {phase === "searching" ? <span role="status">搜索中 {progress.done}/{progress.total}<progress max={progress.total || 1} value={progress.done} /></span> : null}
+        </span>
+      </div>;
+    })()}
 
     {/* 结果区常驻包裹层：页面引导的「逐行确认」步骤 target，空状态与列表态都在这里。 */}
     <section className="pl-results" data-page-guide-pl-results="true">
@@ -479,11 +580,14 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
             onClick={() => applyPreset(preset.min, preset.max)}
           >{preset.label}</button>)}
         </div>
-        <button
+        <Button
           disabled={!pending.length}
           onClick={() => setRows((current) => acceptAllCandidates(current))}
-          title="把「有候选但分数不够」的曲目按第一个候选直接收下，之后仍可在列表里逐条改回"
-        >收下待定{pending.length ? ` · ${pending.length}` : ""}</button>
+          size="sm"
+          title="将“有候选但分数不足”的曲目按首个候选一键收下，之后仍可在列表中逐条修改"
+          type="button"
+          variant="secondary"
+        >收下待定{pending.length ? ` · ${pending.length}` : ""}</Button>
       </div>
 
       {/* 「全部难度」时轨道本来就是禁用的，整块隐藏，把高度还给列表。 */}
@@ -503,11 +607,11 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
         <DifficultySpread stars={availableStars} min={scope.min} max={scope.max} />
       </div> : null}
 
-      {preview.error ? <p className="online-notice" role="status">{preview.error}<button onClick={preview.clearError}>知道了</button></p> : null}
+      {preview.error ? <p className="online-notice" role="status">{preview.error}<Button onClick={preview.clearError} size="sm" type="button" variant="ghost">知道了</Button></p> : null}
 
       {attention.length ? <p className="pl-attention" role="status">
         <AlertTriangle />
-        有 {attention.length} 首需要确认（{[summary.uncertain ? `待定 ${summary.uncertain}` : null, summary.unmatched ? `未找到 ${summary.unmatched}` : null, summary.failed ? `失败 ${summary.failed}` : null].filter(Boolean).join(" · ")}），它们不会被自动写入收藏夹。{summary.uncertain ? "待定的可以点右侧「收下待定」批量收下。" : ""}
+        有 {attention.length} 首需要确认（{[summary.uncertain ? `待定 ${summary.uncertain}` : null, summary.unmatched ? `未找到 ${summary.unmatched}` : null, summary.failed ? `失败 ${summary.failed}` : null].filter(Boolean).join(" · ")}），它们不会被自动写入收藏夹。{summary.uncertain ? "待定曲目可点击右侧“收下待定”批量加入。" : ""}
       </p> : null}
 
       {visible.length ? <ul className="pl-rows">
@@ -524,26 +628,38 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
       </ul> : <div className="pl-empty">
         <SearchX aria-hidden="true" />
         <strong>{filter === "all" ? "暂时没有可查看的曲目" : "当前筛选下没有曲目"}</strong>
-        <small>{filter === "all" ? "解析歌单后，这里会逐行显示匹配结果。" : "换一个筛选条件，或点「全部」查看所有条目。"}</small>
+        <small>{filter === "all" ? "解析歌单后，这里会逐行显示匹配结果。" : "切换筛选条件，或点击“全部”查看所有条目。"}</small>
       </div>}
     </> : <div className="pl-empty">
       <ListMusic aria-hidden="true" />
       <strong>还没有解析任何曲目</strong>
-      <small>粘贴链接或列表后点「解析并匹配」，这里会逐行显示匹配结果。</small>
+      <small>粘贴链接或曲目列表后点击“解析并匹配”，这里会逐行显示匹配结果。</small>
     </div>}
     </section>
 
+    {/* 写入范围的模式筛选：只影响「加入收藏夹」，不改变列表与匹配流程。 */}
+    {rows.length ? <div className="pl-mode-scope">
+      <span className="pl-mode-caption">写入模式</span>
+      <ImportRulesetPicker value={importRulesets} onChange={toggleImportRulesets} />
+      {!importRulesets.length ? <small className="pl-mode-hint">请至少选择一种模式</small>
+        : writableCandidates.length ? null
+        : <small className="pl-mode-hint">所选模式下没有可写入的难度</small>}
+    </div> : null}
+
     <footer className="pl-footer">
       <div>
-        {busy ? <button onClick={cancel}>停止匹配</button> : null}
-        {!busy && resumable > 0 ? <button
+        {busy ? <Button onClick={cancel} size="sm" type="button" variant="secondary">停止匹配</Button> : null}
+        {!busy && resumable > 0 ? <Button
           disabled={cooldownLeft > 0}
           onClick={() => void resume()}
+          size="sm"
           title={cooldownLeft > 0
             ? `接口限流冷却中，还需等待 ${cooldownLeft} 秒`
             : `接着搜索剩下的 ${resumable} 首，已完成的匹配不会重做`}
-        ><Play />{cooldownLeft > 0 ? `限流等待 ${cooldownLeft}s` : "继续导入"}</button> : null}
-        {rows.length && !busy ? <button onClick={reset}><X />清空</button> : null}
+          type="button"
+          variant="secondary"
+        ><Play className="size-3.5" />{cooldownLeft > 0 ? `限流等待 ${cooldownLeft}s` : "继续导入"}</Button> : null}
+        {rows.length && !busy ? <Button onClick={() => { setNewFolderName(null); reset(); }} size="sm" type="button" variant="ghost"><X className="size-3.5" />清空</Button> : null}
       </div>
       {rows.length ? <div className="pl-target">
         {/*
@@ -556,28 +672,48 @@ function PlaylistImportContents({ ruleset, importer, input, onInputChange, onDon
           value={targetFolderId}
           // 搜索与选目标文件夹互不影响，只在真正写入时锁住，避免用户以为控件坏了。
           disabled={submitting}
-          onChange={(event) => { setFolderChoice(event.target.value); setNewFolderName(""); }}
+          onChange={(event) => { setFolderChoice(event.target.value); setNewFolderName(null); }}
         >
           {writableFolders.map((folder) => <option key={folder.id} value={folder.id}>{folder.name}</option>)}
           <option value="">＋ 新建收藏夹…</option>
         </select>
-        {targetFolderId === "" ? <input
+        {targetFolderId === "" ? <Input
           className="pl-target-name"
           aria-label="新收藏夹名称"
-          value={newFolderName}
+          value={effectiveNewFolderName}
           onChange={(event) => setNewFolderName(event.target.value)}
           placeholder="例如：想练的流图"
         /> : null}
-        {foldersQuery.isError ? <button onClick={() => void foldersQuery.refetch()} title="读取收藏夹失败，点击重试">重试</button> : null}
+        <label className="pl-auto-download">
+          <input
+            type="checkbox"
+            checked={autoDownloadAfterWrite}
+            disabled={submitting}
+            onChange={(event) => setAutoDownloadAfterWrite(event.target.checked)}
+          />
+          写入后立即补齐谱面
+        </label>
+        {foldersQuery.isError ? <Button onClick={() => void foldersQuery.refetch()} size="sm" title="读取收藏夹失败，点击重试" type="button" variant="secondary">重试</Button> : null}
       </div> : null}
-      <button
-        className="is-primary"
-        disabled={!candidates.length || submitting || busy}
-        title={busy ? "全部曲目匹配完成（或点左侧「停止匹配」主动截断）后才能写入收藏夹" : undefined}
+      <Button
+        disabled={!writableCandidates.length || submitting || busy}
+        loading={submitting}
+        title={!importRulesets.length
+          ? "请至少选择一种模式"
+          : busy
+            ? "全部曲目匹配完成（或点击左侧“停止匹配”主动截断）后才能写入收藏夹"
+            : undefined}
         onClick={() => void submit()}
+        size="sm"
+        type="button"
+        variant="primary"
       >
-        {submitting ? "正在写入…" : busy ? "匹配中，完成后可写入" : `加入收藏夹 · ${summary.selected} 首（${candidates.length} 个难度${excluded > 0 ? `，另 ${excluded} 个被星级条件排除` : ""}）`}
-      </button>
+        {submitting
+          ? "正在写入…"
+          : busy
+            ? "匹配中，完成后可写入"
+            : `加入收藏夹 · ${summary.selected} 首（${writableCandidates.length} 个难度${excluded > 0 ? `，另 ${excluded} 个被星级条件排除` : ""}${modeExcluded > 0 ? `，另有 ${modeExcluded} 个不在所选模式` : ""}）`}
+      </Button>
     </footer>
   </>;
 }
@@ -586,14 +722,23 @@ function PlaylistImportShell({ session }: { session: PlaylistImportSession }) {
   const { ruleset } = useMode();
   const navigate = useNavigate();
   // 写入成功后直接带用户去收藏夹页确认结果，闭环有出口。
-  return <div className="playlist-import-page space-y-5">
+  return <div
+    className="playlist-import-page space-y-5"
+    onMouseDown={(event) => {
+      // 屏蔽中键自动滚动：长列表页里误按中键会进入 autoscroll 模式滚动整页，
+      // 逐行确认的阅读流会被打断；页面滚动与引导定位也无需它。
+      if (event.button === 1) event.preventDefault();
+    }}
+  >
     <PageHeader title="歌单导入" />
     <PlaylistImportContents
       ruleset={ruleset}
       importer={session.importer}
       input={session.input}
       onInputChange={session.setInput}
-      onDone={() => navigate("/collections")}
+      onDone={(folderId, autoDownload) =>
+        navigate("/collections", autoDownload ? { state: { autoDownloadFolderId: folderId } } : undefined)
+      }
     />
   </div>;
 }

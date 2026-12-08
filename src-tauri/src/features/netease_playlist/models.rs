@@ -11,6 +11,12 @@ pub struct NeteaseTrack {
     pub album: String,
     /// 时长（毫秒）。部分老歌曲可能缺失，缺失时为 0。
     pub duration_ms: u64,
+    /// 曲目标题别名（来自网易云 `alia`/`alias`/`tns`/`transNames`，已清洗去重）。
+    #[serde(default)]
+    pub title_aliases: Vec<String>,
+    /// 歌手别名（来自网易云 `ar[].alias`/`artists[].alias`/`trans`，已清洗去重）。
+    #[serde(default)]
+    pub artist_aliases: Vec<String>,
 }
 
 /// 一次歌单拉取的完整结果。

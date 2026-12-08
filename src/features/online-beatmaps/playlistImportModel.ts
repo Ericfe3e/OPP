@@ -4,11 +4,13 @@ import type {
   Ruleset,
 } from "../../shared/types/osu";
 import {
-  isRankedStatus,
+  dedupeBeatmapsets,
+  matchesStatusScope,
   parsePlaylistId,
   parsePlaylistText,
   pickBestCandidate,
   rankCandidates,
+  resolveStatusScope,
   type PickOptions,
   type PlaylistCandidate,
   type PlaylistEntry,
@@ -115,16 +117,23 @@ export function resolvePlaylistInput(input: string): ResolvedPlaylistInput {
   return entries.length ? { kind: "text", entries } : { kind: "empty" };
 }
 
-/** 歌单曲目转换为复核条目。行号即歌单里的顺序，用于界面上定位。 */
+/** 歌单曲目转换为复核条目。行号即歌单里的顺序，并透传后端解析的曲名与歌手别名。 */
 export function entriesFromTracks(
-  tracks: Array<{ title: string; artist: string; duration_ms?: number }>,
+  tracks: Array<{
+    title: string;
+    artist: string;
+    duration_ms?: number;
+    title_aliases?: string[];
+    artist_aliases?: string[];
+  }>,
 ): PlaylistEntry[] {
   return tracks.map((track, index) => ({
     title: track.title,
     artist: track.artist,
     line: index + 1,
-    // 后端一直在返回时长，之前在这里丢掉了——它是区分同名不同曲的关键信号。
     durationMs: track.duration_ms && track.duration_ms > 0 ? track.duration_ms : undefined,
+    titleAliases: track.title_aliases?.length ? track.title_aliases : undefined,
+    artistAliases: track.artist_aliases?.length ? track.artist_aliases : undefined,
   }));
 }
 
@@ -170,10 +179,8 @@ export function markRowFailed(
 /**
  * 把一次搜索结果写进对应行。
  *
- * 候选与择优都只看「已上架」的谱面集（ranked / approved）：歌单导入只关心能正常
- * 计分的谱面，graveyard 与 pending 收进收藏夹没有意义。候选池先在本地过滤一次，
- * 是为了让换选列表和自动择优使用同一个池子——否则会出现「自动选中的那个不在
- * 换选列表里」这种自相矛盾的界面。
+ * 候选池入口先按 `beatmapset.id` 去重（消除多级降级返回同一谱面集时的重复项与 React duplicate key），
+ * 再按有效 `statusScope` 过滤，确保换选列表与自动择优共用同一候选池。
  */
 export function applySearchResult(
   rows: PlaylistRow[],
@@ -181,12 +188,15 @@ export function applySearchResult(
   beatmapsets: OnlineBeatmapset[],
   options: PickOptions = {},
 ): PlaylistRow[] {
+  const statusScope = resolveStatusScope(options);
   return replaceRow(rows, key, (row) => {
-    const pool = beatmapsets.filter((item) => isRankedStatus(item.status));
-    const selected = pickBestCandidate(row.entry, pool, options);
+    const pool = dedupeBeatmapsets(beatmapsets).filter((item) =>
+      matchesStatusScope(item.status, statusScope),
+    );
+    const selected = pickBestCandidate(row.entry, pool, { ...options, statusScope });
     return {
       ...row,
-      // 有候选但没选中 = 待定（多半是同名不同曲），与「一个候选都没有」分开统计。
+      // 有候选但没选中 = 待定（多半是同名不同曲），与“一个候选都没有”分开统计。
       status: selected ? "matched" : pool.length ? "uncertain" : "unmatched",
       candidates: rankCandidates(row.entry, pool, ALTERNATIVE_LIMIT),
       selected,

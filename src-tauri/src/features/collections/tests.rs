@@ -640,3 +640,173 @@ fn copy_directory_preserves_nested_files() {
     );
     assert_eq!(fs::read(target.join("sub/audio.mp3")).unwrap(), b"id3");
 }
+
+/// 压缩比防炸弹校验只拦展开后 ≥ 4 MB 的异常大文件：20 KB 文本 .osu 压成 90 字节
+/// 不应被误杀，而 10 MB 压成 10 KB 的真炸弹必须被拦截。
+#[test]
+fn compression_ratio_check_allows_small_text_files_and_blocks_bombs() {
+    assert!(!downloads::is_suspicious_compression_ratio(0, 0));
+    assert!(downloads::is_suspicious_compression_ratio(1024, 0));
+    assert!(!downloads::is_suspicious_compression_ratio(20 * 1024, 90));
+    assert!(downloads::is_suspicious_compression_ratio(
+        10 * 1024 * 1024,
+        10 * 1024
+    ));
+}
+
+/// 导出目录指向真实 osu!stable 或 osu!lazer 安装目录时必须拒绝，避免覆盖原库。
+#[test]
+fn lazer_export_rejects_game_installation_directory() {
+    let stable_dir = tempfile::tempdir().unwrap();
+    fs::write(stable_dir.path().join("osu!.exe"), b"stub").unwrap();
+    let error =
+        stable::resolve_lazer_export_dir(&stable_dir.path().display().to_string()).unwrap_err();
+    assert_eq!(error.code, "INVALID_DIRECTORY");
+
+    let lazer_dir = tempfile::tempdir().unwrap();
+    fs::write(lazer_dir.path().join("client.realm"), b"stub").unwrap();
+    let error =
+        stable::resolve_lazer_export_dir(&lazer_dir.path().display().to_string()).unwrap_err();
+    assert_eq!(error.code, "INVALID_DIRECTORY");
+}
+
+/// lazer 导出带入刚下载的 `.osz`：解压进导出目录 `Songs/`、回填收藏夹条目的精确 MD5
+/// 供 `collection.db` 写入，且不把 Stable 本地 `resolved` 误标为已安装。
+#[test]
+fn lazer_export_extracts_archives_and_backfills_checksums_without_marking_stable_resolved() {
+    let workspace = tempfile::tempdir().unwrap();
+    let service = CollectionService::new(workspace.path()).unwrap();
+    let folder = service.create("网易云歌单", "user").unwrap();
+    service.enable_stable_sync(&folder.id).unwrap();
+    service
+        .add_entries(
+            &folder.id,
+            vec![CollectionCandidate {
+                beatmap_id: Some(501),
+                beatmapset_id: Some(500),
+                checksum: None,
+                ruleset: Some("osu".into()),
+                difficulty_name: "Insane".into(),
+                title: "Song Title".into(),
+                artist: "Artist".into(),
+                creator: "Mapper".into(),
+                local_client: None,
+                local_resource_id: None,
+            }],
+        )
+        .unwrap();
+
+    // 构造真实 .osz 压缩包（含 .osu 与音频）
+    let osz_path = workspace.path().join("500 Artist - Song Title.osz");
+    let osu_bytes = b"osu file format v14\n[General]\nMode:0\n[Metadata]\nTitle:Song Title\nArtist:Artist\nCreator:Mapper\nVersion:Insane\nBeatmapID:501\nBeatmapSetID:500\n";
+    {
+        let file = fs::File::create(&osz_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default();
+        zip.start_file("chart.osu", options).unwrap();
+        std::io::Write::write_all(&mut zip, osu_bytes).unwrap();
+        zip.start_file("audio.mp3", options).unwrap();
+        std::io::Write::write_all(&mut zip, b"fake-mp3").unwrap();
+        zip.finish().unwrap();
+    }
+
+    let export_dir = workspace.path().join("lazer-bundle");
+    let songs_root = export_dir.join("Songs");
+    let extracted = downloads::extract_archives_for_bundle(
+        &songs_root,
+        &[osz_path.display().to_string()],
+        true,
+    )
+    .unwrap();
+    assert_eq!(extracted.extracted_sets, 1);
+    assert_eq!(extracted.deleted_archives, 1);
+    assert!(
+        !osz_path.exists(),
+        "解压成功后应自动删除对应的临时 .osz 文件"
+    );
+    assert!(
+        songs_root
+            .join("500 Artist - Song Title/chart.osu")
+            .is_file()
+    );
+    assert!(
+        songs_root
+            .join("500 Artist - Song Title/audio.mp3")
+            .is_file()
+    );
+
+    let selected = std::collections::HashSet::from([folder.id.clone()]);
+    service
+        .update(|file| {
+            let (resolved, unresolved) = downloads::apply_downloaded_maps(
+                file,
+                &selected,
+                &extracted.downloaded,
+                &extracted.legacy_maps,
+                false,
+            );
+            assert_eq!(resolved, 1);
+            assert_eq!(unresolved, 0);
+            Ok(())
+        })
+        .unwrap();
+
+    let file = service.value.lock().unwrap();
+    let entry = &file.folders[0].entries[0];
+    assert!(
+        !entry.resolved,
+        "仅解压进 lazer 导出包时不应误标 Stable 已安装"
+    );
+    let expected_md5 = entry.checksum.clone().expect("应已回填精确 MD5");
+
+    let (db, skipped, checksums) =
+        stable::selected_stable_db(&file, std::slice::from_ref(&folder.id));
+    assert_eq!(skipped, 0);
+    assert!(checksums.contains(&expected_md5));
+    stable::write_lazer_import_files(&db, &export_dir).unwrap();
+    let parsed = parse_stable_db(&fs::read(export_dir.join("collection.db")).unwrap()).unwrap();
+    assert_eq!(parsed.folders[0].checksums, vec![expected_md5]);
+}
+
+/// 清理已解压曲包：仅删 `.osz`；若在专属临时目录且目录变空则顺带删目录，绝不碰普通目录或非曲包文件。
+#[test]
+fn cleanup_extracted_archive_deletes_osz_and_empty_temp_cache_only() {
+    let workspace = tempfile::tempdir().unwrap();
+    let cache_dir = workspace.path().join(".opp-lazer-cache");
+    fs::create_dir_all(&cache_dir).unwrap();
+    let osz = cache_dir.join("123 Artist - Song.osz");
+    fs::write(&osz, b"zip").unwrap();
+    assert!(downloads::cleanup_extracted_archive(&osz));
+    assert!(!osz.exists());
+    assert!(!cache_dir.exists(), "空临时缓存目录应自动清理");
+
+    let desktop_dir = workspace.path().join("Desktop");
+    fs::create_dir_all(&desktop_dir).unwrap();
+    let note = desktop_dir.join("notes.txt");
+    let desktop_osz = desktop_dir.join("456 Artist - Track.osz");
+    fs::write(&note, b"keep").unwrap();
+    fs::write(&desktop_osz, b"zip").unwrap();
+    assert!(!downloads::cleanup_extracted_archive(&note));
+    assert!(downloads::cleanup_extracted_archive(&desktop_osz));
+    assert!(note.is_file(), "非 .osz 文件绝不能被删除");
+    assert!(desktop_dir.is_dir(), "普通目录（如桌面）绝不能被删除");
+}
+
+/// 触发 osu!stable 重建索引前把原 `osu!.db` 安全改名为 `osu!.db.opp-bak`。
+#[test]
+fn stage_osu_db_for_rebuild_moves_db_to_backup() {
+    let stable_root = tempfile::tempdir().unwrap();
+    assert!(!stable::stage_osu_db_for_rebuild(stable_root.path()).unwrap());
+
+    let db = stable_root.path().join("osu!.db");
+    let bak = stable_root.path().join("osu!.db.opp-bak");
+    fs::write(&db, b"v1-db-bytes").unwrap();
+    assert!(stable::stage_osu_db_for_rebuild(stable_root.path()).unwrap());
+    assert!(!db.exists());
+    assert_eq!(fs::read(&bak).unwrap(), b"v1-db-bytes");
+
+    // 第二次触发时应平滑替换旧备份而不报错。
+    fs::write(&db, b"v2-db-bytes").unwrap();
+    assert!(stable::stage_osu_db_for_rebuild(stable_root.path()).unwrap());
+    assert_eq!(fs::read(&bak).unwrap(), b"v2-db-bytes");
+}

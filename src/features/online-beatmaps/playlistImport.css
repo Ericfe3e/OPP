@@ -8,15 +8,15 @@
   --online-line: #ebeff633;
 }
 
-/* ---- 控件基线（原来由 .online-stage / .online-dialog 提供，portal 下需自带） ---- */
+/* ---- 控件基线：用 :where() 保持零附加特异性，避免压过 .pl-status-scope / .pl-summary / .pl-star-presets 的选中高亮 ---- */
 
-.playlist-import-page button {
+.playlist-import-page :where(button:not([data-slot="button"]):not(.import-ruleset-chip)) {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: 7px;
-  min-height: 34px;
-  padding: 7px 10px;
+  min-height: 32px;
+  padding: 6px 10px;
   border: 1px solid var(--online-line);
   border-radius: 6px;
   background: transparent;
@@ -26,31 +26,24 @@
   cursor: pointer;
 }
 
-.playlist-import-page button:hover:not(:disabled) {
+.playlist-import-page :where(button:not([data-slot="button"]):not(.import-ruleset-chip)):hover:not(:disabled) {
   background: #b5d7ff16;
   border-color: var(--theme-primary-light);
 }
 
-.playlist-import-page button:disabled {
+.playlist-import-page :where(button:not([data-slot="button"]):not(.import-ruleset-chip)):disabled {
   opacity: 0.45;
   cursor: not-allowed;
 }
 
-.playlist-import-page :is(button, input, select, textarea):focus-visible {
+.playlist-import-page :is(button:not([data-slot="button"]), input, select, textarea):focus-visible {
   outline: 2px solid var(--theme-primary-light);
   outline-offset: 2px;
 }
 
-.playlist-import-page button.is-primary {
-  background: var(--theme-primary);
-  border-color: transparent;
-  color: var(--on-primary, #111820);
-  font-weight: 650;
-}
-
-.playlist-import-page svg {
-  width: 16px;
-  height: 16px;
+.playlist-import-page :where(button:not([data-slot="button"]):not(.import-ruleset-chip)) svg {
+  width: 15px;
+  height: 15px;
   flex-shrink: 0;
 }
 
@@ -122,6 +115,84 @@
   align-items: center;
   justify-content: space-between;
   gap: 12px;
+}
+
+.pl-search-options {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  font-size: 11px;
+  color: var(--text-muted, #aeb9c9);
+}
+
+.pl-search-caption {
+  flex-shrink: 0;
+  font-weight: 600;
+}
+
+.pl-status-scope {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.pl-status-scope button {
+  height: 28px;
+  min-height: 28px;
+  padding: 3px 10px;
+  gap: 5px;
+  border-radius: 7px;
+  font-size: 11px;
+  color: var(--text-muted, #aeb9c9);
+  opacity: 0.78;
+  transition: background-color 0.15s ease, border-color 0.15s ease, color 0.15s ease, opacity 0.15s ease;
+}
+
+.pl-status-scope button:hover:not(:disabled) {
+  opacity: 1;
+}
+
+.pl-status-scope button[data-active] {
+  opacity: 1;
+  border-color: var(--theme-primary, #67e8f9);
+  background: var(--theme-primary-muted, rgba(103, 232, 249, 0.14));
+  box-shadow: inset 0 0 0 1px var(--theme-primary-soft, rgba(103, 232, 249, 0.28));
+  color: var(--theme-primary-light, var(--text, #f5f3ee));
+  font-weight: 600;
+}
+
+.pl-status-scope button[data-active]:hover:not(:disabled) {
+  background: var(--theme-primary-soft, rgba(103, 232, 249, 0.26));
+  border-color: var(--theme-primary, #67e8f9);
+}
+
+.pl-status-scope button svg.pl-status-check {
+  width: 12px;
+  height: 12px;
+  flex-shrink: 0;
+  color: var(--theme-primary, #67e8f9);
+}
+
+:root[data-theme-mode="light"] .pl-status-scope button[data-active] {
+  color: var(--theme-primary, #2563eb);
+}
+
+.pl-fallback-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  margin-left: auto;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pl-fallback-toggle input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--theme-primary);
 }
 
 .pl-input-actions small {
@@ -364,8 +435,7 @@
   margin-left: auto;
 }
 
-.pl-star-presets button,
-.pl-batch > button {
+.pl-star-presets button {
   height: 26px;
   min-height: 26px;
   padding: 2px 10px;
@@ -463,6 +533,12 @@
   color: #f0c46a;
   font-size: 11px;
   line-height: 1.5;
+  flex-shrink: 0;
+}
+
+.pl-attention svg {
+  width: 15px;
+  height: 15px;
   flex-shrink: 0;
 }
 
@@ -720,6 +796,26 @@
 
 /* ---------------------------------------------------------------- 底部 */
 
+/* 写入范围的模式筛选行：只影响「加入收藏夹」，视觉上贴着 footer。 */
+.pl-mode-scope {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  margin-top: 10px;
+  flex-shrink: 0;
+  font-size: 11px;
+  color: var(--text-muted, #aeb9c9);
+}
+
+.pl-mode-caption {
+  flex-shrink: 0;
+}
+
+.pl-mode-hint {
+  color: #fbbf24;
+}
+
 .pl-footer {
   display: flex;
   align-items: center;
@@ -775,6 +871,23 @@
 
 .pl-target-name {
   width: 150px;
+}
+
+.pl-auto-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 11px;
+  color: var(--text-muted, #aeb9c9);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.pl-auto-download input[type="checkbox"] {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--theme-primary);
 }
 
 :root[data-theme-mode="light"] .pl-target select,
@@ -838,6 +951,10 @@
 }
 
 :root[data-theme-mode="light"] .pl-attention {
+  color: #8a5a00;
+}
+
+:root[data-theme-mode="light"] .pl-mode-hint {
   color: #8a5a00;
 }
 

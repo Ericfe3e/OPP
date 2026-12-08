@@ -8,6 +8,10 @@ export interface NeteasePlaylistTrack {
   artist: string;
   album: string;
   duration_ms: number;
+  /** 曲目标题别名（译名/副题/原语名，已清洗去重）。 */
+  title_aliases?: string[];
+  /** 歌手别名（罗马字/英文/日文原名，已清洗去重）。 */
+  artist_aliases?: string[];
 }
 
 export interface NeteasePlaylist {
